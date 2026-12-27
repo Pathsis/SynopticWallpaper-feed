@@ -43,8 +43,8 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
   - `AFDIAN_USER_ID` / `AFDIAN_TOKEN`：爱发电开发者后台 `https://afdian.com/dashboard/dev` 的创作者 user_id 与 API Token（只参与 OpenAPI 签名，不写入日志）；2026-12-28 已配置，`/afdian/health` 为 `configured:true`，在创作者认证完成前 Webhook URL 保存会被平台拦截，但每 10 分钟 cron 会主动 `query-order` 自动发码
 - 邮箱/激活码：D1 只保存邮箱 `HMAC-SHA256("synoptic-email:"+email)` 与激活码 `SHA-256`，明文邮箱只用于当次派生/发私信，不落库；`afdian_orders` 记录处理状态（`fulfilled` / `send_failed` / `needs_review`）。
 - 爱发电商品配置：售卖商品（`product_type=1`，最低 ¥1）；开启“自定义信息收集”加必填“邮箱”字段，并提示买家下单时在留言/自定义信息填激活邮箱；**不要启用自动随机回复**。Webhook URL 配到 `https://api.synoptic.pathos.page/afdian/webhook`。
-- 授权期限：爱发电订单默认 `AFDIAN_LICENSE_DAYS=14`，**从发码/付款时间起算**（发码时写 `expires_at = now + 14 天`、`license_days=NULL`；到期后激活返回 `invalid_code`，已激活设备 refresh 失败回退 2D）。`0` 表示长期有效；手动 `auth-codes.py --days N` 也是发码起算，`--license-days 14` 仍是可选的“首次激活起算”模式。
-- 可选环境变量：`AFDIAN_LICENSE_DAYS`（默认 `14`）、`AFDIAN_ALLOWED_SKU_IDS` / `AFDIAN_ALLOWED_PLAN_IDS`（逗号分隔，仅这些商品/方案发码）、`AFDIAN_RECONCILE_PAGES`（默认 2）、`AFDIAN_RECONCILE_LIMIT`（默认 20）、`DOWNLOAD_BASE_URL`（默认 `https://api.synoptic.pathos.page`）、`DOWNLOAD_SECRET`（未设置时回退 `AUTH_CODE_SECRET`/`AUTH_JWT_SECRET`，设置了请保持稳定，否则旧下载链接失效）。
+- 授权期限：爱发电订单**激活后长期有效（永久）**：发码时 `expires_at=NULL`、`license_days=NULL`，只写 `redeem_by = now + AFDIAN_REDEEM_DAYS（默认 14 天）`；未在发码起 14 天内首次激活的码返回 `invalid_code`，已激活的同一邮箱+码之后仍可换绑/重新激活。手动 `auth-codes.py --days N` 仍是发码起算的定期授权，`--license-days 14` 为可选的激活起算模式。
+- 可选环境变量：`AFDIAN_REDEEM_DAYS`（默认 `14`，首次激活期限；`0` 表示不限期）、`AFDIAN_ALLOWED_SKU_IDS` / `AFDIAN_ALLOWED_PLAN_IDS`（逗号分隔，仅这些商品/方案发码）、`AFDIAN_RECONCILE_PAGES`（默认 2）、`AFDIAN_RECONCILE_LIMIT`（默认 20）、`DOWNLOAD_BASE_URL`（默认 `https://api.synoptic.pathos.page`）、`DOWNLOAD_SECRET`（未设置时回退 `AUTH_CODE_SECRET`/`AUTH_JWT_SECRET`，设置了请保持稳定，否则旧下载链接失效）。
 - 直接分发 APK 托管与上传（新版本覆盖同一 key）：
   ```sh
   wrangler r2 bucket create synoptic-downloads   # 仅首次

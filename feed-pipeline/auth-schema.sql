@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS activation_codes (
   max_devices INTEGER NOT NULL DEFAULT 1,
   expires_at INTEGER,
   license_days INTEGER,
+  redeem_by INTEGER,
   revoked_at INTEGER,
   email_hash TEXT,
   last_rebind_at INTEGER,

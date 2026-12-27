@@ -228,12 +228,21 @@ async function activate(request, env, nowMs = Date.now()) {
   const deviceHash = await sha256Hex(deviceId);
   const codeRow = await db
     .prepare(
-      "SELECT id, plan, max_devices, expires_at, license_days, revoked_at, email_hash, last_rebind_at FROM activation_codes WHERE code_hash = ?"
+      "SELECT id, plan, max_devices, expires_at, license_days, redeem_by, revoked_at, email_hash, last_rebind_at FROM activation_codes WHERE code_hash = ?"
     )
     .bind(codeHash)
     .first();
   if (!codeRow || codeRow.revoked_at != null || (codeRow.expires_at != null && codeRow.expires_at <= nowMs)) {
     throw new HttpError(400, "invalid_code");
+  }
+  // Permanent Afdian licenses must be first activated before redeem_by; once activated, the
+  // same email+code can keep reactivating/rebinding on new devices after the window closes.
+  if (codeRow.redeem_by != null && codeRow.redeem_by <= nowMs) {
+    const everBound = await db
+      .prepare("SELECT 1 AS bound FROM devices WHERE code_id = ? LIMIT 1")
+      .bind(codeRow.id)
+      .first();
+    if (!everBound) throw new HttpError(400, "invalid_code");
   }
   if (codeRow.email_hash != null && codeRow.email_hash !== eHash) {
     throw new HttpError(403, "email_mismatch");

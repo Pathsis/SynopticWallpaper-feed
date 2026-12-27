@@ -101,7 +101,7 @@ function makeEnv(db = new D1Mock(), overrides = {}) {
     AFDIAN_USER_ID,
     AFDIAN_TOKEN,
     AFDIAN_WEBHOOK_PUBLIC_KEY: PUBLIC_KEY_PEM,
-    AFDIAN_LICENSE_DAYS: "14",
+    AFDIAN_REDEEM_DAYS: "14",
     ...overrides,
   };
 }
@@ -255,9 +255,11 @@ test("signed Afdian webhook issues pre-bound code, sends private message, and is
   assert.equal(codeRow.note, `afdian:${order.out_trade_no}`);
   assert.equal(codeRow.code_hash, createHash("sha256").update(normalizeActivationCode(code)).digest("hex"));
   assert.equal(codeRow.license_days, null);
-  assert.ok(codeRow.expires_at >= Date.now() + 14 * 86_400_000 - 10_000);
-  assert.ok(codeRow.expires_at <= Date.now() + 14 * 86_400_000 + 10_000);
-  assert.match(sendCall.params.content, /发码起 14 天有效/);
+  assert.equal(codeRow.expires_at, null);
+  assert.ok(codeRow.redeem_by >= Date.now() + 14 * 86_400_000 - 10_000);
+  assert.ok(codeRow.redeem_by <= Date.now() + 14 * 86_400_000 + 10_000);
+  assert.match(sendCall.params.content, /激活后长期有效/);
+  assert.match(sendCall.params.content, /发码起 14 天内完成首次激活/);
   const orderRow = env.AUTH_DB.db.prepare("SELECT * FROM afdian_orders WHERE out_trade_no = ?").get(order.out_trade_no);
   assert.equal(orderRow.status, "fulfilled");
   assert.ok(orderRow.message_sent_at);
@@ -286,11 +288,10 @@ test("signed Afdian webhook issues pre-bound code, sends private message, and is
   assert.equal(ok.status, 200);
   const okBody = await ok.json();
   assert.equal(okBody.plan, "pro");
-  assert.equal(okBody.licenseExpiresAt, codeRow.expires_at);
-  assert.ok(okBody.licenseExpiresAt >= before + 14 * 86_400_000 - 10_000);
-  assert.ok(okBody.licenseExpiresAt <= Date.now() + 14 * 86_400_000 + 5_000);
-  const activatedRow = env.AUTH_DB.db.prepare("SELECT expires_at FROM activation_codes WHERE order_id = ?").get(order.out_trade_no);
-  assert.equal(activatedRow.expires_at, codeRow.expires_at);
+  assert.equal(okBody.licenseExpiresAt, null);
+  const activatedRow = env.AUTH_DB.db.prepare("SELECT expires_at, redeem_by FROM activation_codes WHERE order_id = ?").get(order.out_trade_no);
+  assert.equal(activatedRow.expires_at, null);
+  assert.equal(activatedRow.redeem_by, codeRow.redeem_by);
 });
 
 test("invalid webhook signature and non-applicable orders have no side effects", async () => {
@@ -499,6 +500,55 @@ test("signed download link serves the direct APK only for issued, non-revoked or
   // A revoked/refunded order cannot be downloaded anymore.
   env.AUTH_DB.exec("UPDATE activation_codes SET revoked_at = ? WHERE order_id = ?", Date.now(), order.out_trade_no);
   assert.equal((await worker.fetch(new Request(url), dlEnv)).status, 403);
+});
+
+test("Afdian redemption deadline blocks unactivated codes but keeps activated licenses permanent", async () => {
+  const env = makeEnv();
+  const expiredCode = {
+    id: "code_afdian_expired_redeem",
+    code_hash: createHash("sha256").update(normalizeActivationCode("SW-REEM-2345-6789")).digest("hex"),
+    plan: "pro", max_devices: 1, expires_at: null, license_days: null,
+    redeem_by: Date.now() - 1000, revoked_at: null, email_hash: null,
+    note: "afdian:order-expired", created_at: Date.now(), order_id: "order-expired",
+  };
+  env.AUTH_DB.exec(
+    `INSERT INTO activation_codes (id, code_hash, plan, max_devices, expires_at, license_days, redeem_by, revoked_at, email_hash, note, created_at, order_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    expiredCode.id, expiredCode.code_hash, expiredCode.plan, expiredCode.max_devices,
+    null, null, expiredCode.redeem_by, null, null, expiredCode.note, expiredCode.created_at, expiredCode.order_id
+  );
+  const activate = (body) => worker.fetch(new Request("https://api.example/auth/activate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }), env);
+  const denied = await activate({ code: "SW-REEM-2345-6789", email: "late@example.com", deviceId: "device-late-0001" });
+  assert.equal(denied.status, 400);
+  assert.equal((await denied.json()).error, "invalid_code");
+
+  // An activated code can still rebind after the redemption window (permanent license).
+  const live = {
+    id: "code_afdian_live_perm",
+    code_hash: createHash("sha256").update(normalizeActivationCode("SW-PERM-2345-6789")).digest("hex"),
+    plan: "pro", max_devices: 1, expires_at: null, license_days: null,
+    redeem_by: Date.now() + 14 * 86_400_000, revoked_at: null, email_hash: await emailHash(env, "buyer@example.com"),
+    note: "afdian:order-live", created_at: Date.now(), order_id: "order-live",
+  };
+  env.AUTH_DB.exec(
+    `INSERT INTO activation_codes (id, code_hash, plan, max_devices, expires_at, license_days, redeem_by, revoked_at, email_hash, note, created_at, order_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    live.id, live.code_hash, live.plan, live.max_devices, null, null, live.redeem_by, null,
+    live.email_hash, live.note, live.created_at, live.order_id
+  );
+  const first = await activate({ code: "SW-PERM-2345-6789", email: "buyer@example.com", deviceId: "device-perm-0001" });
+  assert.equal(first.status, 200);
+  assert.equal((await first.json()).licenseExpiresAt, null);
+  env.AUTH_DB.exec("UPDATE activation_codes SET redeem_by = ? WHERE id = ?", Date.now() - 1000, live.id);
+  const rebind = await activate({ code: "SW-PERM-2345-6789", email: "buyer@example.com", deviceId: "device-perm-0002" });
+  assert.equal(rebind.status, 200);
+  assert.equal((await rebind.json()).licenseExpiresAt, null);
+  const wrongEmail = await activate({ code: "SW-PERM-2345-6789", email: "other@example.com", deviceId: "device-perm-0003" });
+  assert.equal(wrongEmail.status, 403);
 });
 
 test("reconciliation and webhook no-op gracefully before Afdian secrets are configured", async () => {

@@ -345,8 +345,8 @@ export async function verifyAfdianWebhookSignature(env, payload) {
 
 // --- Order fulfillment ---------------------------------------------------------------------
 
-function licenseDurationDays(env) {
-  const raw = env.AFDIAN_LICENSE_DAYS;
+function redeemWindowDays(env) {
+  const raw = env.AFDIAN_REDEEM_DAYS;
   if (raw === undefined || raw === null || raw === "") return 14;
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed < 0) return 14;
@@ -369,16 +369,18 @@ function matchesAllowlist(env, order) {
   return true;
 }
 
-function formatAfdianMessage(code, order, licenseDays, downloadUrl) {
-  const validity = licenseDays > 0 ? `发码起 ${licenseDays} 天有效` : "长期有效";
+function formatAfdianMessage(code, order, redeemDays, downloadUrl) {
   const lines = [
     "【SynopticWallpaper Pro 3D】",
     `激活码：${code}`,
-    `授权有效期：${validity}`,
+    "授权有效期：激活后长期有效",
+  ];
+  if (redeemDays > 0) lines.push(`请于发码起 ${redeemDays} 天内完成首次激活`);
+  lines.push(
     "激活方式：打开 App → 激活 Pro 3D → 填写下单时填写的邮箱 + 此激活码。",
     "一码绑定 1 台设备；换设备请使用同一邮箱与激活码重新激活。",
-    `订单号：${order.out_trade_no}`,
-  ];
+    `订单号：${order.out_trade_no}`
+  );
   if (downloadUrl) lines.push(`App 下载：${downloadUrl}`);
   return lines.join("\n");
 }
@@ -472,15 +474,15 @@ export async function processAfdianOrder(order, env, opts = {}) {
   const eHash = await emailHash(env, email);
   const code = await deriveActivationCode(env, email, outTradeNo);
   const codeHash = await sha256Hex(normalizeActivationCode(code));
-  const days = licenseDurationDays(env);
-  // Afdian licenses expire N days after issuance (the order payment time), matching the
-  // product rule "发码起 14 天有效"; no activation-time duration is applied.
-  const expiresAt = days > 0 ? nowMs + days * 86_400_000 : null;
+  const redeemDays = redeemWindowDays(env);
+  // Afdian licenses are permanent after activation; the code must be first activated within
+  // redeemDays of issuance (payment), matching the product rule.
+  const redeemBy = redeemDays > 0 ? nowMs + redeemDays * 86_400_000 : null;
   const codeId = `code_afdian_${outTradeNo.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 80)}`;
 
   // Idempotency: activation_codes.order_id has a partial unique index.
   const existing = await db
-    .prepare("SELECT id, code_hash, email_hash, expires_at, license_days, revoked_at FROM activation_codes WHERE order_id = ?")
+    .prepare("SELECT id, code_hash, email_hash, expires_at, license_days, redeem_by, revoked_at FROM activation_codes WHERE order_id = ?")
     .bind(outTradeNo)
     .first();
   let codeRow = existing;
@@ -488,14 +490,14 @@ export async function processAfdianOrder(order, env, opts = {}) {
     await db
       .prepare(
         `INSERT INTO activation_codes
-           (id, code_hash, plan, max_devices, expires_at, license_days, revoked_at, email_hash, last_rebind_at, rebind_count, note, created_at, order_id)
-         VALUES (?, ?, 'pro', 1, ?, NULL, NULL, ?, NULL, 0, ?, ?, ?)
+           (id, code_hash, plan, max_devices, expires_at, license_days, redeem_by, revoked_at, email_hash, last_rebind_at, rebind_count, note, created_at, order_id)
+         VALUES (?, ?, 'pro', 1, NULL, NULL, ?, NULL, ?, NULL, 0, ?, ?, ?)
          ON CONFLICT DO NOTHING`
       )
-      .bind(codeId, codeHash, expiresAt, eHash, `afdian:${outTradeNo}`, nowMs, outTradeNo)
+      .bind(codeId, codeHash, redeemBy, eHash, `afdian:${outTradeNo}`, nowMs, outTradeNo)
       .run();
     codeRow = await db
-      .prepare("SELECT id, code_hash, email_hash, expires_at, license_days, revoked_at FROM activation_codes WHERE order_id = ?")
+      .prepare("SELECT id, code_hash, email_hash, expires_at, license_days, redeem_by, revoked_at FROM activation_codes WHERE order_id = ?")
       .bind(outTradeNo)
       .first();
   }
@@ -531,7 +533,7 @@ export async function processAfdianOrder(order, env, opts = {}) {
   const nowSec = Math.floor(nowMs / 1000);
   const downloadUrl = await signedDownloadUrl(env, outTradeNo);
   try {
-    await sendAfdianMessage(env, userId, formatAfdianMessage(code, order, days, downloadUrl), { fetchImpl, nowSec });
+    await sendAfdianMessage(env, userId, formatAfdianMessage(code, order, redeemDays, downloadUrl), { fetchImpl, nowSec });
   } catch (error) {
     const message = String(error?.message || error).slice(0, 200);
     await upsertOrderRecord(db, {
