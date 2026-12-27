@@ -12,7 +12,7 @@ import {
   reconcileAfdianOrders,
   verifyAfdianWebhookSignature,
 } from "./afdian-service.js";
-import { emailHash, normalizeActivationCode } from "./auth-service.js";
+import { emailHash, normalizeActivationCode, signAccessToken } from "./auth-service.js";
 import { signedDownloadUrl, verifyDownloadToken } from "./download-service.js";
 import worker from "./api-worker.js";
 
@@ -549,6 +549,66 @@ test("Afdian redemption deadline blocks unactivated codes but keeps activated li
   assert.equal((await rebind.json()).licenseExpiresAt, null);
   const wrongEmail = await activate({ code: "SW-PERM-2345-6789", email: "other@example.com", deviceId: "device-perm-0003" });
   assert.equal(wrongEmail.status, 403);
+});
+
+test("in-app update manifest and APK require a valid app JWT", async () => {
+  const env = makeEnv();
+  const apkBytes = new TextEncoder().encode("latest-apk-bytes");
+  const manifestText = JSON.stringify({
+    versionCode: 999,
+    versionName: "9.9.9",
+    sha256: "a".repeat(64),
+    size: apkBytes.length,
+    notes: "test update",
+    publishedAt: "2026-12-28T00:00:00.000Z",
+  });
+  const bucket = {
+    async get(key) {
+      if (key === "latest.json") {
+        return { size: manifestText.length, async text() { return manifestText; } };
+      }
+      if (key === "synopticwallpaper-direct.apk") {
+        return {
+          size: apkBytes.length,
+          body: new ReadableStream({ start(c) { c.enqueue(apkBytes); c.close(); } }),
+        };
+      }
+      return null;
+    },
+    async head(key) {
+      if (key === "synopticwallpaper-direct.apk") return { size: apkBytes.length };
+      return null;
+    },
+  };
+  const dlEnv = { ...env, DOWNLOAD_BUCKET: bucket };
+  const now = Math.floor(Date.now() / 1000);
+  const proJwt = await signAccessToken(
+    { iss: "synoptic-auth", sub: "dev_1", plan: "pro", iat: now, exp: now + 1800 },
+    JWT_SECRET
+  );
+  const guestJwt = await signAccessToken(
+    { iss: "synoptic-auth", sub: "guest_1", plan: "free", iat: now, exp: now + 1800 },
+    JWT_SECRET
+  );
+  const manifestUrl = "https://api.synoptic.pathos.page/download/direct/latest.json";
+  assert.equal((await worker.fetch(new Request(manifestUrl), dlEnv)).status, 401);
+  const proRes = await worker.fetch(new Request(manifestUrl, { headers: { Authorization: `Bearer ${proJwt}` } }), dlEnv);
+  assert.equal(proRes.status, 200);
+  const proBody = await proRes.json();
+  assert.equal(proBody.versionCode, 999);
+  assert.equal(proBody.apkUrl, "https://api.synoptic.pathos.page/download/direct/latest");
+  const guestRes = await worker.fetch(new Request(manifestUrl, { headers: { Authorization: `Bearer ${guestJwt}` } }), dlEnv);
+  assert.equal(guestRes.status, 200);
+
+  const apkUrl = "https://api.synoptic.pathos.page/download/direct/latest";
+  assert.equal((await worker.fetch(new Request(apkUrl), dlEnv)).status, 401);
+  const apkRes = await worker.fetch(new Request(apkUrl, { headers: { Authorization: `Bearer ${proJwt}` } }), dlEnv);
+  assert.equal(apkRes.status, 200);
+  assert.equal(apkRes.headers.get("Content-Type"), "application/vnd.android.package-archive");
+  assert.equal(await apkRes.text(), "latest-apk-bytes");
+  const headRes = await worker.fetch(new Request(apkUrl, { method: "HEAD", headers: { Authorization: `Bearer ${proJwt}` } }), dlEnv);
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.headers.get("Content-Length"), String(apkBytes.length));
 });
 
 test("reconciliation and webhook no-op gracefully before Afdian secrets are configured", async () => {

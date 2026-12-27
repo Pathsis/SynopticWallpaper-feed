@@ -7,10 +7,11 @@
 // - serves DOWNLOAD_BUCKET object `synopticwallpaper-direct.apk`; overwrite that object when a new
 //   direct APK is released so all existing buyer links keep working.
 
-import { hmacHex } from "./auth-service.js";
+import { hmacHex, verifyAccessToken } from "./auth-service.js";
 
 export const DIRECT_APK_KEY = "synopticwallpaper-direct.apk";
 export const DIRECT_APK_FILENAME = "SynopticWallpaper-direct.apk";
+export const DIRECT_UPDATE_MANIFEST_KEY = "latest.json";
 const TOKEN_CONTEXT = "download:v1:";
 const TOKEN_HEX_LEN = 32;
 
@@ -68,9 +69,103 @@ export async function verifyDownloadToken(env, orderId, token) {
   return constantTimeStringEqual(String(token).toLowerCase(), expected);
 }
 
+async function hasValidAppJwt(request, env) {
+  const authorization = (request.headers.get("Authorization") || "").trim();
+  if (!/^Bearer\s+/i.test(authorization)) return false;
+  const token = authorization.replace(/^Bearer\s+/i, "").trim();
+  const secret = String(env.AUTH_JWT_SECRET || "").trim();
+  if (!secret) return false;
+  return Boolean(await verifyAccessToken(token, secret));
+}
+
+function apkHeaders(obj, size) {
+  const headers = new Headers();
+  headers.set("Content-Type", "application/vnd.android.package-archive");
+  headers.set("Content-Disposition", `attachment; filename="${DIRECT_APK_FILENAME}"`);
+  headers.set("Cache-Control", "private, no-store");
+  headers.set("X-Content-Type-Options", "nosniff");
+  if (size != null) headers.set("Content-Length", String(size));
+  return headers;
+}
+
+async function serveCurrentApk(request, env) {
+  const bucket = env.DOWNLOAD_BUCKET;
+  if (!bucket) return jsonResponse({ error: "download_not_configured" }, 503);
+  let obj;
+  try {
+    obj = request.method === "HEAD" ? await bucket.head(DIRECT_APK_KEY) : await bucket.get(DIRECT_APK_KEY);
+  } catch {
+    return jsonResponse({ error: "download_unavailable" }, 503);
+  }
+  if (!obj) return jsonResponse({ error: "apk_not_available" }, 404);
+  const headers = apkHeaders(obj, obj.size);
+  if (request.method === "HEAD") return new Response(null, { status: 200, headers });
+  return new Response(obj.body, { status: 200, headers });
+}
+
 export async function handleDownloadRequest(request, env) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
+
+  if (path === "/download/direct/latest.json") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return jsonResponse({ error: "method_not_allowed" }, 405);
+    }
+    if (!(await hasValidAppJwt(request, env))) {
+      return new Response(JSON.stringify({ error: "unauthorized" }), {
+        status: 401,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "WWW-Authenticate": 'Bearer realm="synoptic-update"',
+        },
+      });
+    }
+    if (!env.DOWNLOAD_BUCKET) return jsonResponse({ error: "download_not_configured" }, 503);
+    let obj;
+    try {
+      obj = await env.DOWNLOAD_BUCKET.get(DIRECT_UPDATE_MANIFEST_KEY);
+    } catch {
+      return jsonResponse({ error: "download_unavailable" }, 503);
+    }
+    if (!obj) return jsonResponse({ error: "update_manifest_not_published" }, 404);
+    let manifest;
+    try {
+      manifest = JSON.parse(await obj.text());
+    } catch {
+      return jsonResponse({ error: "invalid_update_manifest" }, 502);
+    }
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+      return jsonResponse({ error: "invalid_update_manifest" }, 502);
+    }
+    if (!manifest.apkUrl) manifest.apkUrl = `${url.origin}/download/direct/latest`;
+    return new Response(JSON.stringify(manifest), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  }
+
+  if (path === "/download/direct/latest") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return jsonResponse({ error: "method_not_allowed" }, 405);
+    }
+    if (!(await hasValidAppJwt(request, env))) {
+      return new Response(JSON.stringify({ error: "unauthorized" }), {
+        status: 401,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "WWW-Authenticate": 'Bearer realm="synoptic-update"',
+        },
+      });
+    }
+    return serveCurrentApk(request, env);
+  }
+
   if (path !== "/download/direct") return jsonResponse({ error: "not_found" }, 404);
   if (request.method !== "GET" && request.method !== "HEAD") {
     return jsonResponse({ error: "method_not_allowed" }, 405);
