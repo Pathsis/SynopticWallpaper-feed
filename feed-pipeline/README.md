@@ -14,10 +14,30 @@
 > - 区域：`east-asia`、`north-america`、`europe`、`oceania`、`southeast-asia`、`mediterranean`、`central-asia`；图层：`gfs`、`fronts`、`ecmwfTemp`、`ecmwfModel`、`hrrr`、`radar`、`radarUs`、`radarEu`、`typhoons`
 > - 方向不变量：所有 3-panel 模型 PNG 与雷达 PNG 都是北在上（row 0 = 北）；HRRR/DWD 采样后需 `[::-1, :]` 翻转；大洋洲西槽位南界 `-55.776573`
 > - 2026-12-24 已实测：未带 token 请求 API 返回 401；带 token 的 `/v1`、`/v2` manifest 与资产返回 200（V2 屏蔽 RainViewer 雷达）；App 1.12.109+ 仅走 API 网关
+> - 授权服务（2026-12-27 上线，直接分发版使用）：同一 `synoptic-api` Worker 提供 `GET /auth/health`、`POST /auth/activate`、`POST /auth/refresh`；D1 数据库 `synoptic-auth` 绑定 `AUTH_DB`（表结构 `auth-schema.sql`）；激活码只存 SHA-256 哈希，绑定设备数上限，签发 30 分钟 HS256 access JWT（`AUTH_JWT_SECRET`，`synoptic-api` 用于验证 feed 请求）与 180 天可轮换 refresh token。激活码生成脚本 `auth-codes.py`：`python3 auth-codes.py --count N --days 365 --max-devices 2 --note ... --csv codes.csv > codes.sql`，再 `wrangler d1 execute synoptic-auth --file=codes.sql --remote`（CSV 含明文码，勿提交仓库）。旧共享 `FEED_API_TOKEN` 仍保留兼容 Play/旧测试包，Play Billing 接入后再移除。
 
 
 
 本目录包含一套面向 **GitHub Actions + CDN** 的统一气象数据探测与打包原型，输出与 Android 客户端 `WeatherField`、`EcmwfTemperature`、`WeatherRepository`、`TyphoonTrackRepository` 完全字节兼容的数据包与 `manifest.json`。
+
+## 授权服务（直接分发版）
+
+Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`，`api-worker.js` 优先路由）：
+
+| 路由 | 说明 |
+| :--- | :--- |
+| `GET /auth/health` | 返回 `{ok:true, service:"synoptic-auth"}` |
+| `POST /auth/activate` | `{code, deviceId, deviceName?}` → 校验激活码哈希/有效期/设备上限，返回 `accessToken`、`refreshToken`、`accessExpiresAt`、`plan`、`licenseExpiresAt` |
+| `POST /auth/refresh` | `{refreshToken, deviceId}` → 轮换 refresh token 并返回新令牌；重放旧 token、设备不匹配、吊销/过期返回 401 |
+
+- D1 绑定 `AUTH_DB` → 数据库 `synoptic-auth`，初始化：`wrangler d1 execute synoptic-auth --file=auth-schema.sql --remote`
+- 密钥：`wrangler secret put AUTH_JWT_SECRET -c wrangler.toml`（同一密钥用于签发 access JWT 与 feed 网关校验；旧 `FEED_API_TOKEN` 继续兼容）
+- 生成激活码（SQL 到 stdout，明文 CSV 勿提交）：
+  ```sh
+  python3 auth-codes.py --count 10 --days 365 --max-devices 2 --note "launch" --csv launch-codes.csv > launch-codes.sql
+  wrangler d1 execute synoptic-auth --file=launch-codes.sql --remote
+  ```
+- 吊销：`UPDATE activation_codes SET revoked_at = <ms> WHERE id = '...'` 或 `UPDATE devices SET revoked_at = <ms> WHERE code_id = '...'`；已签发 access JWT 最多 30 分钟后失效，refresh 立刻失败。
 
 ## 两种发布模式（自动切换）
 

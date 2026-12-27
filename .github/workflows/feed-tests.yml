@@ -39,10 +39,10 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
 
       - name: Run offline feed unit tests
         run: python -m unittest discover -s feed-pipeline -p "test_*.py" -v
 
-      - name: Run API Worker unit tests
-        run: node --test feed-pipeline/test_api_worker.mjs
+      - name: Run API and auth Worker unit tests
+        run: node --test feed-pipeline/test_api_worker.mjs feed-pipeline/test_auth_service.mjs

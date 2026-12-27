@@ -41,9 +41,9 @@ URLs are only retained as migration strings for already-installed prototypes.
 | :--- | :--- |
 | Cloudflare account ID | `<CLOUDFLARE_ACCOUNT_ID>` |
 | R2 bucket | `synopticwallaper-feed` (WNAM), private (custom domain removed) |
-| API gateway | `https://api.synoptic.pathos.page` (Worker `synoptic-api`, binding `FEED_BUCKET`) |
+| API gateway | `https://api.synoptic.pathos.page` (Worker `synoptic-api`, bindings `FEED_BUCKET` + `AUTH_DB`; `/auth/*` direct-distribution activation) |
 | Worker config/source | `feed-pipeline/wrangler.toml`, `feed-pipeline/api-worker.js` |
-| Worker secrets | `FEED_API_TOKEN` (feed auth), see cron Worker docs below |
+| Worker secrets | `FEED_API_TOKEN` (legacy/shared auth), `AUTH_JWT_SECRET` (direct activation JWT signing/verification), see cron Worker docs below |
 | S3 API endpoint | `https://<CLOUDFLARE_ACCOUNT_ID>.r2.cloudflarestorage.com` |
 | S3 bucket path | `s3://synopticwallaper-feed/` |
 | R2 API token | Account API token `synopticwallaper-feed-upload`, Object Read & Write, scoped to `synopticwallaper-feed` only |

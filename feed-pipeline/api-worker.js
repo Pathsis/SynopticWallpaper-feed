@@ -15,6 +15,8 @@
 //   wrangler deploy -c wrangler.toml
 //   wrangler secret put FEED_API_TOKEN -c wrangler.toml
 
+import { handleAuthRequest, verifyAccessToken } from "./auth-service.js";
+
 const API_VERSIONS = new Set(["v1", "v2"]);
 
 function jsonResponse(body, status = 200, version = "v1", extraHeaders = {}) {
@@ -68,11 +70,20 @@ function requestToken(request) {
   return (request.headers.get("X-API-Key") || "").trim();
 }
 
+function authConfigured(env) {
+  return Boolean(String(env.FEED_API_TOKEN || "").trim() || String(env.AUTH_JWT_SECRET || "").trim());
+}
+
 async function isAuthorized(request, env) {
-  const expected = String(env.FEED_API_TOKEN || "").trim();
-  if (!expected) return false;
   const supplied = requestToken(request);
   if (!supplied) return false;
+  const jwtSecret = String(env.AUTH_JWT_SECRET || "").trim();
+  if (jwtSecret && supplied.split(".").length === 3) {
+    const claims = await verifyAccessToken(supplied, jwtSecret);
+    if (claims) return true;
+  }
+  const expected = String(env.FEED_API_TOKEN || "").trim();
+  if (!expected) return false;
   return constantTimeEqual(supplied, expected);
 }
 
@@ -143,6 +154,10 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
+    if (path === "/auth" || path.startsWith("/auth/")) {
+      return handleAuthRequest(request, env);
+    }
+
     if (request.method !== "GET" && request.method !== "HEAD") {
       return jsonResponse({ error: "method_not_allowed" }, 405);
     }
@@ -178,7 +193,7 @@ export default {
       );
     }
 
-    if (!String(env.FEED_API_TOKEN || "").trim()) {
+    if (!authConfigured(env)) {
       return jsonResponse({ error: "auth_not_configured" }, 503, version);
     }
     if (!(await isAuthorized(request, env))) {

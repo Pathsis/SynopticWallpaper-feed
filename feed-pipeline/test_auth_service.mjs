@@ -1,0 +1,272 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import {
+  handleAuthRequest,
+  normalizeActivationCode,
+  signAccessToken,
+  verifyAccessToken,
+} from "./auth-service.js";
+import worker from "./api-worker.js";
+
+const schema = readFileSync(new URL("./auth-schema.sql", import.meta.url), "utf8");
+const JWT_SECRET = "test-auth-jwt-secret";
+const LEGACY_TOKEN = "legacy-feed-token";
+const CODE = "SW-TEST-2345-6789";
+
+function sha256Hex(value) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+class D1Mock {
+  constructor() {
+    this.db = new DatabaseSync(":memory:");
+    this.db.exec(schema);
+  }
+
+  prepare(sql) {
+    const statement = this.db.prepare(sql);
+    const adapter = {
+      values: [],
+      bind(...values) {
+        this.values = values;
+        return this;
+      },
+      async first() {
+        return statement.get(...this.values) ?? null;
+      },
+      async run() {
+        const info = statement.run(...this.values);
+        return { success: true, meta: { changes: Number(info.changes) } };
+      },
+      async all() {
+        return { results: statement.all(...this.values) };
+      },
+    };
+    return adapter;
+  }
+
+  exec(sql, ...params) {
+    return this.db.prepare(sql).run(...params);
+  }
+}
+
+function addCode(db, options = {}) {
+  const code = options.code ?? CODE;
+  const id = options.id ?? "code_test_1";
+  db.exec(
+    `INSERT INTO activation_codes (id, code_hash, plan, max_devices, expires_at, revoked_at, note, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    id,
+    sha256Hex(normalizeActivationCode(code)),
+    options.plan ?? "direct",
+    options.maxDevices ?? 2,
+    options.expiresAt ?? null,
+    options.revokedAt ?? null,
+    "test",
+    Date.now()
+  );
+  return { id, code };
+}
+
+function authEnv() {
+  return { AUTH_DB: new D1Mock(), AUTH_JWT_SECRET: JWT_SECRET, FEED_API_TOKEN: LEGACY_TOKEN };
+}
+
+function post(path, body, env) {
+  return handleAuthRequest(
+    new Request(`https://api.example${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+    env
+  );
+}
+
+test("auth health is public and auth endpoints validate method", async () => {
+  const env = authEnv();
+  const health = await handleAuthRequest(new Request("https://api.example/auth/health"), env);
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { ok: true, service: "synoptic-auth" });
+
+  const wrongMethod = await handleAuthRequest(new Request("https://api.example/auth/activate"), env);
+  assert.equal(wrongMethod.status, 405);
+  const notFound = await handleAuthRequest(new Request("https://api.example/auth/nope"), env);
+  assert.equal(notFound.status, 404);
+});
+
+test("auth endpoints fail closed when unconfigured", async () => {
+  const env = { AUTH_DB: new D1Mock() };
+  const response = await post("/auth/activate", { code: CODE, deviceId: "device-12345678" }, env);
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).error, "auth_not_configured");
+});
+
+test("activation binds devices up to max_devices and rejects bad codes", async () => {
+  const env = authEnv();
+  addCode(env.AUTH_DB, { maxDevices: 2 });
+
+  const invalid = await post("/auth/activate", { code: "SW-NOPE-NOPE-NOPE", deviceId: "device-aaaaaaaa" }, env);
+  assert.equal(invalid.status, 400);
+  assert.equal((await invalid.json()).error, "invalid_code");
+
+  const first = await post("/auth/activate", { code: CODE, deviceId: "device-aaaaaaaa", deviceName: "Fold5" }, env);
+  assert.equal(first.status, 200);
+  const firstBody = await first.json();
+  assert.equal(firstBody.plan, "direct");
+  assert.ok(firstBody.accessToken.split(".").length === 3);
+  assert.ok(firstBody.refreshToken.length >= 32);
+  assert.ok(firstBody.accessExpiresAt > Date.now() + 20 * 60_000);
+  const claims = await verifyAccessToken(firstBody.accessToken, JWT_SECRET);
+  assert.equal(claims.plan, "direct");
+  assert.equal(claims.code, "code_test_1");
+
+  const second = await post("/auth/activate", { code: "sw test 2345 6789", deviceId: "device-bbbbbbbb" }, env);
+  assert.equal(second.status, 200);
+
+  const third = await post("/auth/activate", { code: CODE, deviceId: "device-cccccccc" }, env);
+  assert.equal(third.status, 403);
+  assert.equal((await third.json()).error, "device_limit_reached");
+
+  // Re-activating an already bound device is allowed and does not consume another slot.
+  const again = await post("/auth/activate", { code: CODE, deviceId: "device-aaaaaaaa" }, env);
+  assert.equal(again.status, 200);
+
+  const expiredDb = new D1Mock();
+  addCode(expiredDb, { code: "SW-EXPD-2345-6789", id: "code_expired", expiresAt: Date.now() - 1000 });
+  const expired = await post(
+    "/auth/activate",
+    { code: "SW-EXPD-2345-6789", deviceId: "device-dddddddd" },
+    { AUTH_DB: expiredDb, AUTH_JWT_SECRET: JWT_SECRET }
+  );
+  assert.equal(expired.status, 400);
+  assert.equal((await expired.json()).error, "invalid_code");
+});
+
+test("refresh rotates tokens and honours revocation and expiry", async () => {
+  const env = authEnv();
+  addCode(env.AUTH_DB);
+  const activation = await (await post("/auth/activate", { code: CODE, deviceId: "device-aaaaaaaa" }, env)).json();
+
+  const refreshed = await post(
+    "/auth/refresh",
+    { refreshToken: activation.refreshToken, deviceId: "device-aaaaaaaa" },
+    env
+  );
+  assert.equal(refreshed.status, 200);
+  const next = await refreshed.json();
+  assert.notEqual(next.refreshToken, activation.refreshToken);
+  assert.ok((await verifyAccessToken(next.accessToken, JWT_SECRET))?.sub);
+
+  // Replaying a rotated token fails.
+  const replay = await post(
+    "/auth/refresh",
+    { refreshToken: activation.refreshToken, deviceId: "device-aaaaaaaa" },
+    env
+  );
+  assert.equal(replay.status, 401);
+
+  // Wrong device cannot use the token.
+  const wrongDevice = await post(
+    "/auth/refresh",
+    { refreshToken: next.refreshToken, deviceId: "device-bbbbbbbb" },
+    env
+  );
+  assert.equal(wrongDevice.status, 401);
+
+  // Revoking the license rejects the next refresh.
+  env.AUTH_DB.exec("UPDATE activation_codes SET revoked_at = ? WHERE id = ?", Date.now(), "code_test_1");
+  const revoked = await post(
+    "/auth/refresh",
+    { refreshToken: next.refreshToken, deviceId: "device-aaaaaaaa" },
+    env
+  );
+  assert.equal(revoked.status, 401);
+});
+
+test("access JWTs verify with HMAC, expiry and tamper checks", async () => {
+  const now = 1_800_000_000;
+  const token = await signAccessToken(
+    { iss: "synoptic-auth", sub: "dev_1", plan: "direct", iat: now, exp: now + 1800 },
+    JWT_SECRET
+  );
+  assert.equal((await verifyAccessToken(token, JWT_SECRET, now + 10)).sub, "dev_1");
+  assert.equal(await verifyAccessToken(token, JWT_SECRET, now + 1801), null);
+  assert.equal(await verifyAccessToken(token, "wrong-secret", now + 10), null);
+  assert.equal(await verifyAccessToken(`${token.slice(0, -1)}x`, JWT_SECRET, now + 10), null);
+  assert.equal(await verifyAccessToken("not-a-jwt", JWT_SECRET, now + 10), null);
+});
+
+function feedEnv() {
+  const manifest = JSON.stringify({ schemaVersion: 1, layers: { gfs: { version: "v" } } });
+  const bytes = new TextEncoder().encode(manifest);
+  const bucket = {
+    async get() {
+      return {
+        size: bytes.length,
+        httpEtag: '"etag"',
+        httpMetadata: { contentType: "application/json" },
+        body: new ReadableStream({ start(c) { c.enqueue(bytes); c.close(); } }),
+        async text() { return manifest; },
+      };
+    },
+    async head() { return null; },
+  };
+  return { FEED_BUCKET: bucket, FEED_API_TOKEN: LEGACY_TOKEN, AUTH_JWT_SECRET: JWT_SECRET };
+}
+
+test("feed gateway accepts valid activation JWTs while keeping the legacy token", async () => {
+  const env = feedEnv();
+  const now = Math.floor(Date.now() / 1000);
+  const validJwt = await signAccessToken(
+    { iss: "synoptic-auth", sub: "dev_1", plan: "direct", iat: now, exp: now + 1800 },
+    JWT_SECRET
+  );
+  const expiredJwt = await signAccessToken(
+    { iss: "synoptic-auth", sub: "dev_1", plan: "direct", iat: now - 3600, exp: now - 10 },
+    JWT_SECRET
+  );
+
+  const ok = await worker.fetch(
+    new Request("https://api.example/v1/manifest.json", { headers: { Authorization: `Bearer ${validJwt}` } }),
+    env
+  );
+  assert.equal(ok.status, 200);
+
+  const expired = await worker.fetch(
+    new Request("https://api.example/v1/manifest.json", { headers: { Authorization: `Bearer ${expiredJwt}` } }),
+    env
+  );
+  assert.equal(expired.status, 401);
+
+  const tampered = await worker.fetch(
+    new Request("https://api.example/v1/manifest.json", { headers: { Authorization: `Bearer ${validJwt}x` } }),
+    env
+  );
+  assert.equal(tampered.status, 401);
+
+  const legacy = await worker.fetch(
+    new Request("https://api.example/v1/manifest.json", { headers: { Authorization: `Bearer ${LEGACY_TOKEN}` } }),
+    env
+  );
+  assert.equal(legacy.status, 200);
+
+  const jwtOnlyEnv = { ...env, FEED_API_TOKEN: "" };
+  assert.equal(
+    (await worker.fetch(
+      new Request("https://api.example/v1/manifest.json", { headers: { Authorization: `Bearer ${validJwt}` } }),
+      jwtOnlyEnv
+    )).status,
+    200
+  );
+  assert.equal(
+    (await worker.fetch(new Request("https://api.example/v1/manifest.json"), jwtOnlyEnv)).status,
+    401
+  );
+
+  const authRoute = await worker.fetch(new Request("https://api.example/auth/health"), authEnv());
+  assert.equal(authRoute.status, 200);
+});

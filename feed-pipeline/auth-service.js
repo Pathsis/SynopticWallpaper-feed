@@ -1,0 +1,313 @@
+// Authorization service for SynopticWallpaper direct-distribution licenses.
+//
+// Routes (served by the same Worker as /v1 and /v2):
+//   GET  /auth/health
+//   POST /auth/activate   { code, deviceId, deviceName? } -> access + refresh tokens
+//   POST /auth/refresh    { refreshToken, deviceId }       -> rotated access + refresh tokens
+//
+// License codes are stored hashed in D1 (`auth-schema.sql`), bound to a limited number of
+// devices, and exchanged for short-lived HS256 access JWTs. The feed Worker verifies the same
+// JWT with AUTH_JWT_SECRET; legacy FEED_API_TOKEN support remains until Play Billing replaces it.
+
+const ACCESS_TTL_SEC = 30 * 60;
+const REFRESH_TTL_SEC = 180 * 24 * 60 * 60;
+const JWT_ISSUER = "synoptic-auth";
+const MAX_BODY_BYTES = 4096;
+const CODE_MAX_LEN = 64;
+const DEVICE_ID_RE = /^[A-Za-z0-9._:-]{8,128}$/;
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const hmacKeyCache = new Map();
+
+class HttpError extends Error {
+  constructor(status, error) {
+    super(error);
+    this.status = status;
+    this.error = error;
+  }
+}
+
+function jsonResponse(body, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      ...extraHeaders,
+    },
+  });
+}
+
+function bytesToBase64Url(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function base64UrlToBytes(value) {
+  const padded = value.replace(/-/g, "+").replace(/_/g, "/") +
+    "=".repeat((4 - (value.length % 4)) % 4);
+  const binary = atob(padded);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+function base64UrlEncodeText(value) {
+  return bytesToBase64Url(encoder.encode(value));
+}
+
+function base64UrlDecodeText(value) {
+  return decoder.decode(base64UrlToBytes(value));
+}
+
+function randomToken(bytes = 32) {
+  const raw = new Uint8Array(bytes);
+  crypto.getRandomValues(raw);
+  return bytesToBase64Url(raw);
+}
+
+async function sha256Hex(value) {
+  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function hmacKey(secret) {
+  let key = hmacKeyCache.get(secret);
+  if (!key) {
+    key = crypto.subtle.importKey(
+      "raw",
+      encoder.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign", "verify"]
+    );
+    hmacKeyCache.set(secret, key);
+  }
+  return key;
+}
+
+/** Same canonical form as auth-codes.py: uppercase alphanumerics only. */
+export function normalizeActivationCode(raw) {
+  return String(raw || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+export async function signAccessToken(claims, secret) {
+  const header = base64UrlEncodeText(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const payload = base64UrlEncodeText(JSON.stringify(claims));
+  const data = `${header}.${payload}`;
+  const signature = await crypto.subtle.sign("HMAC", await hmacKey(secret), encoder.encode(data));
+  return `${data}.${bytesToBase64Url(new Uint8Array(signature))}`;
+}
+
+/** Returns the verified claims, or null for malformed, wrongly signed or expired tokens. */
+export async function verifyAccessToken(token, secret, nowSec = Math.floor(Date.now() / 1000)) {
+  if (typeof token !== "string" || !secret) return null;
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const header = JSON.parse(base64UrlDecodeText(parts[0]));
+    if (header.alg !== "HS256" || header.typ !== "JWT") return null;
+    const valid = await crypto.subtle.verify(
+      "HMAC",
+      await hmacKey(secret),
+      base64UrlToBytes(parts[2]),
+      encoder.encode(`${parts[0]}.${parts[1]}`)
+    );
+    if (!valid) return null;
+    const payload = JSON.parse(base64UrlDecodeText(parts[1]));
+    if (!payload || payload.iss !== JWT_ISSUER) return null;
+    if (typeof payload.sub !== "string" || payload.sub.length === 0) return null;
+    if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || payload.exp <= nowSec) return null;
+    if (typeof payload.iat === "number" && payload.iat > nowSec + 300) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+async function readJsonBody(request) {
+  const declared = Number(request.headers.get("content-length") || 0);
+  if (declared > MAX_BODY_BYTES) throw new HttpError(413, "body_too_large");
+  const text = await request.text();
+  if (encoder.encode(text).length > MAX_BODY_BYTES) throw new HttpError(413, "body_too_large");
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "invalid_json");
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw new HttpError(400, "invalid_json");
+  return body;
+}
+
+function requireConfig(env) {
+  if (!env.AUTH_DB || !String(env.AUTH_JWT_SECRET || "")) {
+    throw new HttpError(503, "auth_not_configured");
+  }
+  return env.AUTH_DB;
+}
+
+async function issueAccessToken(env, codeRow, deviceId, nowMs) {
+  const nowSec = Math.floor(nowMs / 1000);
+  return signAccessToken(
+    {
+      iss: JWT_ISSUER,
+      sub: deviceId,
+      code: codeRow.id,
+      plan: codeRow.plan || "direct",
+      iat: nowSec,
+      exp: nowSec + ACCESS_TTL_SEC,
+    },
+    env.AUTH_JWT_SECRET
+  );
+}
+
+async function issueTokens(env, db, codeRow, deviceId, deviceHash, nowMs) {
+  const refreshToken = randomToken(32);
+  const refreshHash = await sha256Hex(refreshToken);
+  await db
+    .prepare(
+      "INSERT INTO refresh_tokens (token_hash, device_id, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, NULL)"
+    )
+    .bind(refreshHash, deviceId, nowMs, nowMs + REFRESH_TTL_SEC * 1000)
+    .run();
+  const accessToken = await issueAccessToken(env, codeRow, deviceId, nowMs);
+  return {
+    accessToken,
+    refreshToken,
+    accessExpiresAt: nowMs + ACCESS_TTL_SEC * 1000,
+    plan: codeRow.plan || "direct",
+    licenseExpiresAt: codeRow.expires_at ?? null,
+  };
+}
+
+async function activate(request, env, nowMs = Date.now()) {
+  const db = requireConfig(env);
+  const body = await readJsonBody(request);
+  const code = normalizeActivationCode(body.code);
+  const deviceId = String(body.deviceId || "").trim();
+  const deviceName = String(body.deviceName || "").trim().slice(0, 80);
+  if (code.length < 8 || code.length > CODE_MAX_LEN) throw new HttpError(400, "invalid_code");
+  if (!DEVICE_ID_RE.test(deviceId)) throw new HttpError(400, "invalid_device");
+
+  const codeHash = await sha256Hex(code);
+  const deviceHash = await sha256Hex(deviceId);
+  const codeRow = await db
+    .prepare(
+      "SELECT id, plan, max_devices, expires_at, revoked_at FROM activation_codes WHERE code_hash = ?"
+    )
+    .bind(codeHash)
+    .first();
+  if (!codeRow || codeRow.revoked_at != null || (codeRow.expires_at != null && codeRow.expires_at <= nowMs)) {
+    throw new HttpError(400, "invalid_code");
+  }
+
+  let device = await db
+    .prepare("SELECT id, revoked_at FROM devices WHERE code_id = ? AND device_hash = ?")
+    .bind(codeRow.id, deviceHash)
+    .first();
+  if (device) {
+    if (device.revoked_at != null) throw new HttpError(403, "device_revoked");
+    await db
+      .prepare("UPDATE devices SET last_seen_at = ?, device_name = ? WHERE id = ?")
+      .bind(nowMs, deviceName, device.id)
+      .run();
+  } else {
+    const newId = `dev_${crypto.randomUUID()}`;
+    const result = await db
+      .prepare(
+        `INSERT INTO devices (id, code_id, device_hash, device_name, bound_at, last_seen_at, revoked_at)
+         SELECT ?, ?, ?, ?, ?, ?, NULL
+         WHERE (SELECT COUNT(*) FROM devices WHERE code_id = ? AND revoked_at IS NULL) < ?`
+      )
+      .bind(newId, codeRow.id, deviceHash, deviceName, nowMs, nowMs, codeRow.id, codeRow.max_devices)
+      .run();
+    if (!result || !result.meta || result.meta.changes !== 1) {
+      throw new HttpError(403, "device_limit_reached");
+    }
+    device = { id: newId };
+  }
+
+  const tokens = await issueTokens(env, db, codeRow, device.id, deviceHash, nowMs);
+  return jsonResponse(tokens, 200);
+}
+
+async function refresh(request, env, nowMs = Date.now()) {
+  const db = requireConfig(env);
+  const body = await readJsonBody(request);
+  const refreshToken = String(body.refreshToken || "").trim();
+  const deviceId = String(body.deviceId || "").trim();
+  if (refreshToken.length < 20 || refreshToken.length > 256) throw new HttpError(401, "invalid_refresh");
+  if (!DEVICE_ID_RE.test(deviceId)) throw new HttpError(401, "invalid_refresh");
+
+  const tokenHash = await sha256Hex(refreshToken);
+  const deviceHash = await sha256Hex(deviceId);
+  const row = await db
+    .prepare(
+      `SELECT rt.token_hash, rt.revoked_at AS rt_revoked_at, rt.expires_at AS rt_expires_at,
+              d.id AS device_id, d.device_hash, d.revoked_at AS device_revoked_at,
+              c.id AS code_id, c.plan, c.expires_at AS code_expires_at, c.revoked_at AS code_revoked_at
+         FROM refresh_tokens rt
+         JOIN devices d ON d.id = rt.device_id
+         JOIN activation_codes c ON c.id = d.code_id
+        WHERE rt.token_hash = ?`
+    )
+    .bind(tokenHash)
+    .first();
+  if (
+    !row ||
+    row.rt_revoked_at != null ||
+    row.rt_expires_at <= nowMs ||
+    row.device_revoked_at != null ||
+    row.code_revoked_at != null ||
+    (row.code_expires_at != null && row.code_expires_at <= nowMs) ||
+    row.device_hash !== deviceHash
+  ) {
+    throw new HttpError(401, "invalid_refresh");
+  }
+
+  await db
+    .prepare("UPDATE refresh_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL")
+    .bind(nowMs, tokenHash)
+    .run();
+  await db
+    .prepare("UPDATE devices SET last_seen_at = ? WHERE id = ?")
+    .bind(nowMs, row.device_id)
+    .run();
+
+  const codeRow = { id: row.code_id, plan: row.plan, expires_at: row.code_expires_at };
+  const tokens = await issueTokens(env, db, codeRow, row.device_id, deviceHash, nowMs);
+  return jsonResponse(tokens, 200);
+}
+
+export async function handleAuthRequest(request, env) {
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/\/+$/, "") || "/";
+
+  if (path === "/auth/health") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "GET, HEAD" });
+    }
+    return jsonResponse({ ok: true, service: "synoptic-auth" });
+  }
+
+  if (path === "/auth/activate" || path === "/auth/refresh") {
+    if (request.method !== "POST") {
+      return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "POST" });
+    }
+    try {
+      return path === "/auth/activate"
+        ? await activate(request, env)
+        : await refresh(request, env);
+    } catch (error) {
+      if (error instanceof HttpError) return jsonResponse({ error: error.error }, error.status);
+      console.error("auth service error", error);
+      return jsonResponse({ error: "server_error" }, 500);
+    }
+  }
+
+  return jsonResponse({ error: "not_found" }, 404);
+}
