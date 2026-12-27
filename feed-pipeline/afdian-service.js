@@ -370,7 +370,7 @@ function matchesAllowlist(env, order) {
 }
 
 function formatAfdianMessage(code, order, licenseDays, downloadUrl) {
-  const validity = licenseDays > 0 ? `激活起 ${licenseDays} 天有效` : "长期有效";
+  const validity = licenseDays > 0 ? `发码起 ${licenseDays} 天有效` : "长期有效";
   const lines = [
     "【SynopticWallpaper Pro 3D】",
     `激活码：${code}`,
@@ -473,11 +473,12 @@ export async function processAfdianOrder(order, env, opts = {}) {
   const code = await deriveActivationCode(env, email, outTradeNo);
   const codeHash = await sha256Hex(normalizeActivationCode(code));
   const days = licenseDurationDays(env);
-  const licenseDays = days > 0 ? days : null;
+  // Afdian licenses expire N days after issuance (the order payment time), matching the
+  // product rule "发码起 14 天有效"; no activation-time duration is applied.
+  const expiresAt = days > 0 ? nowMs + days * 86_400_000 : null;
   const codeId = `code_afdian_${outTradeNo.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 80)}`;
 
-  // Idempotency: activation_codes.order_id has a partial unique index. Duration-based licenses
-  // leave expires_at NULL at issuance; auth-service sets it at first activation.
+  // Idempotency: activation_codes.order_id has a partial unique index.
   const existing = await db
     .prepare("SELECT id, code_hash, email_hash, expires_at, license_days, revoked_at FROM activation_codes WHERE order_id = ?")
     .bind(outTradeNo)
@@ -488,10 +489,10 @@ export async function processAfdianOrder(order, env, opts = {}) {
       .prepare(
         `INSERT INTO activation_codes
            (id, code_hash, plan, max_devices, expires_at, license_days, revoked_at, email_hash, last_rebind_at, rebind_count, note, created_at, order_id)
-         VALUES (?, ?, 'pro', 1, NULL, ?, NULL, ?, NULL, 0, ?, ?, ?)
+         VALUES (?, ?, 'pro', 1, ?, NULL, NULL, ?, NULL, 0, ?, ?, ?)
          ON CONFLICT DO NOTHING`
       )
-      .bind(codeId, codeHash, licenseDays, eHash, `afdian:${outTradeNo}`, nowMs, outTradeNo)
+      .bind(codeId, codeHash, expiresAt, eHash, `afdian:${outTradeNo}`, nowMs, outTradeNo)
       .run();
     codeRow = await db
       .prepare("SELECT id, code_hash, email_hash, expires_at, license_days, revoked_at FROM activation_codes WHERE order_id = ?")

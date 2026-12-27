@@ -254,9 +254,10 @@ test("signed Afdian webhook issues pre-bound code, sends private message, and is
   assert.equal(codeRow.email_hash, expectedEmailHash);
   assert.equal(codeRow.note, `afdian:${order.out_trade_no}`);
   assert.equal(codeRow.code_hash, createHash("sha256").update(normalizeActivationCode(code)).digest("hex"));
-  assert.equal(codeRow.license_days, 14);
-  assert.equal(codeRow.expires_at, null);
-  assert.match(sendCall.params.content, /激活起 14 天有效/);
+  assert.equal(codeRow.license_days, null);
+  assert.ok(codeRow.expires_at >= Date.now() + 14 * 86_400_000 - 10_000);
+  assert.ok(codeRow.expires_at <= Date.now() + 14 * 86_400_000 + 10_000);
+  assert.match(sendCall.params.content, /发码起 14 天有效/);
   const orderRow = env.AUTH_DB.db.prepare("SELECT * FROM afdian_orders WHERE out_trade_no = ?").get(order.out_trade_no);
   assert.equal(orderRow.status, "fulfilled");
   assert.ok(orderRow.message_sent_at);
@@ -285,10 +286,11 @@ test("signed Afdian webhook issues pre-bound code, sends private message, and is
   assert.equal(ok.status, 200);
   const okBody = await ok.json();
   assert.equal(okBody.plan, "pro");
-  assert.ok(okBody.licenseExpiresAt >= before + 14 * 86_400_000 - 5_000);
+  assert.equal(okBody.licenseExpiresAt, codeRow.expires_at);
+  assert.ok(okBody.licenseExpiresAt >= before + 14 * 86_400_000 - 10_000);
   assert.ok(okBody.licenseExpiresAt <= Date.now() + 14 * 86_400_000 + 5_000);
   const activatedRow = env.AUTH_DB.db.prepare("SELECT expires_at FROM activation_codes WHERE order_id = ?").get(order.out_trade_no);
-  assert.equal(activatedRow.expires_at, okBody.licenseExpiresAt);
+  assert.equal(activatedRow.expires_at, codeRow.expires_at);
 });
 
 test("invalid webhook signature and non-applicable orders have no side effects", async () => {
