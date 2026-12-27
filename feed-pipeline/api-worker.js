@@ -17,6 +17,7 @@
 
 import { handleAuthRequest, verifyAccessToken } from "./auth-service.js";
 import { handleAfdianRequest, reconcileAfdianOrders } from "./afdian-service.js";
+import { handleDownloadRequest } from "./download-service.js";
 
 const API_VERSIONS = new Set(["v1", "v2"]);
 
@@ -161,6 +162,10 @@ export default {
 
     if (path === "/afdian" || path.startsWith("/afdian/")) {
       return handleAfdianRequest(request, env);
+    }
+
+    if (path === "/download" || path.startsWith("/download/")) {
+      return handleDownloadRequest(request, env);
     }
 
     if (request.method !== "GET" && request.method !== "HEAD") {

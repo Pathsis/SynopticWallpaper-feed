@@ -224,6 +224,30 @@ test("refresh rotates tokens and honours revocation and expiry", async () => {
   assert.equal(revoked.status, 401);
 });
 
+test("duration-based licenses start counting at first activation", async () => {
+  const env = authEnv();
+  const code = "SW-DUR1-2345-6789";
+  env.AUTH_DB.exec(
+    `INSERT INTO activation_codes (id, code_hash, plan, max_devices, expires_at, license_days, revoked_at, note, created_at)
+     VALUES (?, ?, 'pro', 1, NULL, 14, NULL, 'afdian:order-1', ?)`,
+    "code_duration_1",
+    createHash("sha256").update(normalizeActivationCode(code)).digest("hex"),
+    Date.now() - 30 * 86_400_000
+  );
+  const before = Date.now();
+  const res = await post("/auth/activate", { code, email: EMAIL, deviceId: "device-duration-1" }, env);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.ok(body.licenseExpiresAt >= before + 14 * 86_400_000 - 5_000);
+  assert.ok(body.licenseExpiresAt <= Date.now() + 14 * 86_400_000 + 5_000);
+  const row = env.AUTH_DB.db.prepare("SELECT expires_at FROM activation_codes WHERE id = ?").get("code_duration_1");
+  assert.equal(row.expires_at, body.licenseExpiresAt);
+  // Another activation keeps the original end date rather than extending it.
+  const second = await post("/auth/activate", { code, email: EMAIL, deviceId: "device-duration-2" }, env);
+  assert.equal(second.status, 200);
+  assert.equal((await second.json()).licenseExpiresAt, body.licenseExpiresAt);
+});
+
 test("access JWTs verify with HMAC, expiry and tamper checks", async () => {
   const now = 1_800_000_000;
   const token = await signAccessToken(

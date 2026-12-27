@@ -31,18 +31,28 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
 | `POST /auth/activate` | `{code, email, deviceId, deviceName?}` → 校验激活码哈希、预绑定邮箱哈希、有效期、一机一码自动换绑（24h 冷却），返回 `accessToken`、`refreshToken`、`accessExpiresAt`、`plan`、`licenseExpiresAt` |
 | `POST /auth/refresh` | `{refreshToken, deviceId}` → 轮换 refresh token 并返回新令牌；重放旧 token、设备不匹配、吊销/过期返回 401 |
 | `GET /afdian/health` | 返回 `{ok:true, service:"synoptic-afdian", configured}`（不泄露密钥） |
-| `POST /afdian/webhook` | 爱发电订单 Webhook：RSA-SHA256 验签 → 从订单自定义信息/留言提取买家邮箱 → 按订单号派生一单一码 → 预绑定 `email_hash` 写入 D1 → 调用爱发电 `send-msg` 自动私信把激活码发给买家 |
+| `POST /afdian/webhook` | 爱发电订单 Webhook：RSA-SHA256 验签（若签名缺失/不匹配则强制用 OpenAPI `query-order` 反查权威订单；控制台样例测试单仅返回 `ec:200` 不发码）→ 从订单自定义信息/留言提取买家邮箱 → 按订单号派生一单一码 → 预绑定 `email_hash` 写入 D1（14 天授权从首次激活起算）→ 调用爱发电 `send-msg` 自动私信把激活码 + 签名 APK 下载链接发给买家 |
+| `GET/HEAD /download/direct?o=<order>&t=<token>` | 校验 `t = HMAC-SHA256(DOWNLOAD_SECRET‖AUTH_CODE_SECRET‖AUTH_JWT_SECRET, "download:v1:"+order)` 前 32 位十六进制；订单须存在于 `activation_codes` 且未吊销；从 R2 `DOWNLOAD_BUCKET`（`synoptic-downloads`，key `synopticwallpaper-direct.apk`）流式返回直接分发 APK。新版本发布覆盖同一 key 即可，买家旧链接继续有效 |
 | Cron `*/10 * * * *` | `api-worker.js` 的 `scheduled` 调 `reconcileAfdianOrders`：用 `query-order` 对账漏推订单并重试失败的私信发送（未配置爱发电密钥时自动 no-op） |
 
-- D1 绑定 `AUTH_DB` → 数据库 `synoptic-auth`，初始化：`wrangler d1 execute synoptic-auth --file=auth-schema.sql --remote`。旧数据库升级：`wrangler d1 execute synoptic-auth --file=auth-migrations/20261228-afdian-orders.sql --remote`（`activation_codes.order_id` + `afdian_orders` 表）。
+- D1 绑定 `AUTH_DB` → 数据库 `synoptic-auth`，初始化：`wrangler d1 execute synoptic-auth --file=auth-schema.sql --remote`。旧数据库升级：`wrangler d1 execute synoptic-auth --file=auth-migrations/20261228-afdian-orders.sql --remote` 与 `wrangler d1 execute synoptic-auth --file=auth-migrations/20261228-license-days.sql --remote`（`order_id`、`afdian_orders`、`license_days`）。
 - 密钥（`wrangler secret put <NAME> -c wrangler.toml`）：
   - `AUTH_JWT_SECRET`：签发/校验 30 分钟 access JWT（旧 `FEED_API_TOKEN` 继续兼容 Play/旧包）
   - `AUTH_EMAIL_SECRET`：邮箱 HMAC 密钥（未设置时回退 `AUTH_JWT_SECRET`，建议独立设置）
   - `AUTH_CODE_SECRET`：爱发电确定性发码 HMAC 密钥（未设置时回退 `AUTH_JWT_SECRET`；必须与 `AUTH_EMAIL_SECRET`/`AUTH_JWT_SECRET` 分开更稳）
-  - `AFDIAN_USER_ID` / `AFDIAN_TOKEN`：爱发电开发者后台 `https://afdian.com/dashboard/dev` 的创作者 user_id 与 API Token（只参与 OpenAPI 签名，不写入日志）
+  - `AFDIAN_USER_ID` / `AFDIAN_TOKEN`：爱发电开发者后台 `https://afdian.com/dashboard/dev` 的创作者 user_id 与 API Token（只参与 OpenAPI 签名，不写入日志）；2026-12-28 已配置，`/afdian/health` 为 `configured:true`，在创作者认证完成前 Webhook URL 保存会被平台拦截，但每 10 分钟 cron 会主动 `query-order` 自动发码
 - 邮箱/激活码：D1 只保存邮箱 `HMAC-SHA256("synoptic-email:"+email)` 与激活码 `SHA-256`，明文邮箱只用于当次派生/发私信，不落库；`afdian_orders` 记录处理状态（`fulfilled` / `send_failed` / `needs_review`）。
 - 爱发电商品配置：售卖商品（`product_type=1`，最低 ¥1）；开启“自定义信息收集”加必填“邮箱”字段，并提示买家下单时在留言/自定义信息填激活邮箱；**不要启用自动随机回复**。Webhook URL 配到 `https://api.synoptic.pathos.page/afdian/webhook`。
-- 可选环境变量：`AFDIAN_LICENSE_DAYS`（默认 `365`，`0` 表示永久，`expires_at` 目前从发码时间起算）；`AFDIAN_ALLOWED_SKU_IDS` / `AFDIAN_ALLOWED_PLAN_IDS`（逗号分隔，仅这些商品/方案发码）；`AFDIAN_RECONCILE_PAGES`（默认 2）、`AFDIAN_RECONCILE_LIMIT`（默认 20）。
+- 授权期限：爱发电订单默认 `AFDIAN_LICENSE_DAYS=14`，从**首次激活**开始计算（发码时 `license_days=14`、`expires_at=NULL`，`/auth/activate` 首次激活写入 `expires_at = now + 14 天`，之后换设备/刷新沿用同一到期时间）。`0` 表示长期有效；手动 `auth-codes.py --days N` 仍是发码即起算的绝对到期，`--license-days 14` 可生成激活起算的授权码。
+- 可选环境变量：`AFDIAN_LICENSE_DAYS`（默认 `14`）、`AFDIAN_ALLOWED_SKU_IDS` / `AFDIAN_ALLOWED_PLAN_IDS`（逗号分隔，仅这些商品/方案发码）、`AFDIAN_RECONCILE_PAGES`（默认 2）、`AFDIAN_RECONCILE_LIMIT`（默认 20）、`DOWNLOAD_BASE_URL`（默认 `https://api.synoptic.pathos.page`）、`DOWNLOAD_SECRET`（未设置时回退 `AUTH_CODE_SECRET`/`AUTH_JWT_SECRET`，设置了请保持稳定，否则旧下载链接失效）。
+- 直接分发 APK 托管与上传（新版本覆盖同一 key）：
+  ```sh
+  wrangler r2 bucket create synoptic-downloads   # 仅首次
+  wrangler r2 object put synoptic-downloads/synopticwallpaper-direct.apk \
+    --file=../SynopticWallpaper/app/build/outputs/apk/direct/release/app-direct-release.apk \
+    --content-type=application/vnd.android.package-archive --remote
+  ```
+  该 bucket 独立于 `synopticwallaper-feed`，不受 3 天 R2 生命周期清理影响；`wrangler.toml` 绑定 `DOWNLOAD_BUCKET`。
 - 手动/预绑定发码（SQL 到 stdout，明文 CSV 勿提交；含 `--email` 时需本机环境变量 `AUTH_EMAIL_SECRET` 或 `AUTH_JWT_SECRET`，并生成对应 `email_hash`）：
   ```sh
   python3 auth-codes.py --count 10 --days 365 --max-devices 1 --note "launch" --csv launch-codes.csv > launch-codes.sql

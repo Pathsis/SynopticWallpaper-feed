@@ -75,6 +75,22 @@ class AuthCodesTest(unittest.TestCase):
             )
             self.assertNotEqual(0, multi.returncode)
 
+    def test_license_days_is_activation_based(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "codes.csv"
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), "--count", "1", "--license-days", "14",
+                 "--csv", str(csv_path)],
+                check=True, capture_output=True, text=True,
+            )
+            self.assertIn(", NULL, 14, NULL, NULL,", proc.stdout)
+            bad = subprocess.run(
+                [sys.executable, str(SCRIPT), "--count", "1", "--license-days", "14", "--days", "30",
+                 "--csv", str(csv_path)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(0, bad.returncode)
+
 
 if __name__ == "__main__":
     unittest.main()

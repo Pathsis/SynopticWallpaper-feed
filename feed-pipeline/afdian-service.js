@@ -18,6 +18,7 @@ import {
   normalizeEmail,
   sha256Hex,
 } from "./auth-service.js";
+import { signedDownloadUrl } from "./download-service.js";
 
 const AFDIAN_API_BASE = "https://afdian.com/api/open";
 const MAX_WEBHOOK_BYTES = 64 * 1024;
@@ -346,9 +347,9 @@ export async function verifyAfdianWebhookSignature(env, payload) {
 
 function licenseDurationDays(env) {
   const raw = env.AFDIAN_LICENSE_DAYS;
-  if (raw === undefined || raw === null || raw === "") return 365;
+  if (raw === undefined || raw === null || raw === "") return 14;
   const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed < 0) return 365;
+  if (!Number.isFinite(parsed) || parsed < 0) return 14;
   return Math.floor(parsed);
 }
 
@@ -368,14 +369,18 @@ function matchesAllowlist(env, order) {
   return true;
 }
 
-function formatAfdianMessage(code, order) {
-  return [
+function formatAfdianMessage(code, order, licenseDays, downloadUrl) {
+  const validity = licenseDays > 0 ? `激活起 ${licenseDays} 天有效` : "长期有效";
+  const lines = [
     "【SynopticWallpaper Pro 3D】",
     `激活码：${code}`,
+    `授权有效期：${validity}`,
     "激活方式：打开 App → 激活 Pro 3D → 填写下单时填写的邮箱 + 此激活码。",
     "一码绑定 1 台设备；换设备请使用同一邮箱与激活码重新激活。",
     `订单号：${order.out_trade_no}`,
-  ].join("\n");
+  ];
+  if (downloadUrl) lines.push(`App 下载：${downloadUrl}`);
+  return lines.join("\n");
 }
 
 async function upsertOrderRecord(db, record) {
@@ -468,12 +473,13 @@ export async function processAfdianOrder(order, env, opts = {}) {
   const code = await deriveActivationCode(env, email, outTradeNo);
   const codeHash = await sha256Hex(normalizeActivationCode(code));
   const days = licenseDurationDays(env);
-  const expiresAt = days > 0 ? nowMs + days * 86_400_000 : null;
+  const licenseDays = days > 0 ? days : null;
   const codeId = `code_afdian_${outTradeNo.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 80)}`;
 
-  // Idempotency: activation_codes.order_id has a partial unique index.
+  // Idempotency: activation_codes.order_id has a partial unique index. Duration-based licenses
+  // leave expires_at NULL at issuance; auth-service sets it at first activation.
   const existing = await db
-    .prepare("SELECT id, code_hash, email_hash, expires_at, revoked_at FROM activation_codes WHERE order_id = ?")
+    .prepare("SELECT id, code_hash, email_hash, expires_at, license_days, revoked_at FROM activation_codes WHERE order_id = ?")
     .bind(outTradeNo)
     .first();
   let codeRow = existing;
@@ -481,14 +487,14 @@ export async function processAfdianOrder(order, env, opts = {}) {
     await db
       .prepare(
         `INSERT INTO activation_codes
-           (id, code_hash, plan, max_devices, expires_at, revoked_at, email_hash, last_rebind_at, rebind_count, note, created_at, order_id)
-         VALUES (?, ?, 'pro', 1, ?, NULL, ?, NULL, 0, ?, ?, ?)
+           (id, code_hash, plan, max_devices, expires_at, license_days, revoked_at, email_hash, last_rebind_at, rebind_count, note, created_at, order_id)
+         VALUES (?, ?, 'pro', 1, NULL, ?, NULL, ?, NULL, 0, ?, ?, ?)
          ON CONFLICT DO NOTHING`
       )
-      .bind(codeId, codeHash, expiresAt, eHash, `afdian:${outTradeNo}`, nowMs, outTradeNo)
+      .bind(codeId, codeHash, licenseDays, eHash, `afdian:${outTradeNo}`, nowMs, outTradeNo)
       .run();
     codeRow = await db
-      .prepare("SELECT id, code_hash, email_hash, expires_at, revoked_at FROM activation_codes WHERE order_id = ?")
+      .prepare("SELECT id, code_hash, email_hash, expires_at, license_days, revoked_at FROM activation_codes WHERE order_id = ?")
       .bind(outTradeNo)
       .first();
   }
@@ -522,8 +528,9 @@ export async function processAfdianOrder(order, env, opts = {}) {
 
   const fetchImpl = opts.fetchImpl || fetch;
   const nowSec = Math.floor(nowMs / 1000);
+  const downloadUrl = await signedDownloadUrl(env, outTradeNo);
   try {
-    await sendAfdianMessage(env, userId, formatAfdianMessage(code, order), { fetchImpl, nowSec });
+    await sendAfdianMessage(env, userId, formatAfdianMessage(code, order, days, downloadUrl), { fetchImpl, nowSec });
   } catch (error) {
     const message = String(error?.message || error).slice(0, 200);
     await upsertOrderRecord(db, {

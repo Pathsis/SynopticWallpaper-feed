@@ -228,7 +228,7 @@ async function activate(request, env, nowMs = Date.now()) {
   const deviceHash = await sha256Hex(deviceId);
   const codeRow = await db
     .prepare(
-      "SELECT id, plan, max_devices, expires_at, revoked_at, email_hash, last_rebind_at FROM activation_codes WHERE code_hash = ?"
+      "SELECT id, plan, max_devices, expires_at, license_days, revoked_at, email_hash, last_rebind_at FROM activation_codes WHERE code_hash = ?"
     )
     .bind(codeHash)
     .first();
@@ -244,6 +244,15 @@ async function activate(request, env, nowMs = Date.now()) {
       .bind(eHash, codeRow.id)
       .run();
     codeRow.email_hash = eHash;
+  }
+  // Duration-based licenses (e.g. 14 days) start counting from the first activation, not issuance.
+  if (codeRow.expires_at == null && codeRow.license_days != null && Number(codeRow.license_days) > 0) {
+    const expiry = nowMs + Number(codeRow.license_days) * 86_400_000;
+    await db
+      .prepare("UPDATE activation_codes SET expires_at = ? WHERE id = ? AND expires_at IS NULL")
+      .bind(expiry, codeRow.id)
+      .run();
+    codeRow.expires_at = expiry;
   }
 
   let device = await db

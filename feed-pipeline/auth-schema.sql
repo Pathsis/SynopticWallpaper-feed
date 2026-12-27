@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS activation_codes (
   plan TEXT NOT NULL DEFAULT 'direct',
   max_devices INTEGER NOT NULL DEFAULT 1,
   expires_at INTEGER,
+  license_days INTEGER,
   revoked_at INTEGER,
   email_hash TEXT,
   last_rebind_at INTEGER,

@@ -13,6 +13,7 @@ import {
   verifyAfdianWebhookSignature,
 } from "./afdian-service.js";
 import { emailHash, normalizeActivationCode } from "./auth-service.js";
+import { signedDownloadUrl, verifyDownloadToken } from "./download-service.js";
 import worker from "./api-worker.js";
 
 const schema = readFileSync(new URL("./auth-schema.sql", import.meta.url), "utf8");
@@ -100,7 +101,7 @@ function makeEnv(db = new D1Mock(), overrides = {}) {
     AFDIAN_USER_ID,
     AFDIAN_TOKEN,
     AFDIAN_WEBHOOK_PUBLIC_KEY: PUBLIC_KEY_PEM,
-    AFDIAN_LICENSE_DAYS: "365",
+    AFDIAN_LICENSE_DAYS: "14",
     ...overrides,
   };
 }
@@ -241,6 +242,7 @@ test("signed Afdian webhook issues pre-bound code, sends private message, and is
   const code = await deriveActivationCode(env, "buyer@example.com", order.out_trade_no);
   assert.match(sendCall.params.content, new RegExp(code.replace(/-/g, "\\-")));
   assert.match(sendCall.params.content, /2026122800012345/);
+  assert.match(sendCall.params.content, /App 下载：https:\/\/api\.synoptic\.pathos\.page\/download\/direct\?o=2026122800012345&t=[0-9a-f]{32}/);
 
   const expectedEmailHash = await emailHash(env, "buyer@example.com");
   const codeRow = env.AUTH_DB.db.prepare(
@@ -252,7 +254,9 @@ test("signed Afdian webhook issues pre-bound code, sends private message, and is
   assert.equal(codeRow.email_hash, expectedEmailHash);
   assert.equal(codeRow.note, `afdian:${order.out_trade_no}`);
   assert.equal(codeRow.code_hash, createHash("sha256").update(normalizeActivationCode(code)).digest("hex"));
-  assert.ok(codeRow.expires_at > Date.now() + 364 * 86_400_000);
+  assert.equal(codeRow.license_days, 14);
+  assert.equal(codeRow.expires_at, null);
+  assert.match(sendCall.params.content, /激活起 14 天有效/);
   const orderRow = env.AUTH_DB.db.prepare("SELECT * FROM afdian_orders WHERE out_trade_no = ?").get(order.out_trade_no);
   assert.equal(orderRow.status, "fulfilled");
   assert.ok(orderRow.message_sent_at);
@@ -276,9 +280,15 @@ test("signed Afdian webhook issues pre-bound code, sends private message, and is
   const wrong = await activate({ code, email: "someone@example.com", deviceId: "device-wrong-0001" });
   assert.equal(wrong.status, 403);
   assert.equal((await wrong.json()).error, "email_mismatch");
+  const before = Date.now();
   const ok = await activate({ code, email: " BUYER@example.com ", deviceId: "device-right-0001" });
   assert.equal(ok.status, 200);
-  assert.equal((await ok.json()).plan, "pro");
+  const okBody = await ok.json();
+  assert.equal(okBody.plan, "pro");
+  assert.ok(okBody.licenseExpiresAt >= before + 14 * 86_400_000 - 5_000);
+  assert.ok(okBody.licenseExpiresAt <= Date.now() + 14 * 86_400_000 + 5_000);
+  const activatedRow = env.AUTH_DB.db.prepare("SELECT expires_at FROM activation_codes WHERE order_id = ?").get(order.out_trade_no);
+  assert.equal(activatedRow.expires_at, okBody.licenseExpiresAt);
 });
 
 test("invalid webhook signature and non-applicable orders have no side effects", async () => {
@@ -434,6 +444,59 @@ test("Afdian dashboard test payload is acknowledged without issuing a code", asy
   assert.equal(mock.calls.length, 0);
   assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM activation_codes").get().n, 0);
   assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM afdian_orders").get().n, 0);
+});
+
+test("signed download link serves the direct APK only for issued, non-revoked orders", async () => {
+  const env = makeEnv();
+  const order = baseOrder({ out_trade_no: "order-download-1" });
+  const mock = mockAfdianFetch({ lookupOrders: { [order.out_trade_no]: order } });
+  const res = await withGlobalFetch(mock.fetchImpl, () => postWebhook(env, signWebhook(order)));
+  assert.equal(res.status, 200);
+
+  const apkBytes = new TextEncoder().encode("fake-apk-bytes");
+  const downloadBucket = {
+    async get(key) {
+      assert.equal(key, "synopticwallpaper-direct.apk");
+      return {
+        size: apkBytes.length,
+        body: new ReadableStream({ start(c) { c.enqueue(apkBytes); c.close(); } }),
+      };
+    },
+    async head(key) {
+      assert.equal(key, "synopticwallpaper-direct.apk");
+      return { size: apkBytes.length };
+    },
+  };
+  const dlEnv = { ...env, DOWNLOAD_BUCKET: downloadBucket };
+  const url = await signedDownloadUrl(dlEnv, order.out_trade_no);
+  const parsed = new URL(url);
+  assert.equal(parsed.origin + parsed.pathname, "https://api.synoptic.pathos.page/download/direct");
+  const token = parsed.searchParams.get("t");
+  assert.match(token, /^[0-9a-f]{32}$/);
+  assert.equal(await verifyDownloadToken(dlEnv, order.out_trade_no, token), true);
+  assert.equal(await verifyDownloadToken(dlEnv, "other-order", token), false);
+  assert.equal(await verifyDownloadToken(dlEnv, order.out_trade_no, token.replace(/.$/, (c) => (c === "0" ? "1" : "0"))), false);
+
+  const getRes = await worker.fetch(new Request(url), dlEnv);
+  assert.equal(getRes.status, 200);
+  assert.equal(getRes.headers.get("Content-Type"), "application/vnd.android.package-archive");
+  assert.match(getRes.headers.get("Content-Disposition") || "", /SynopticWallpaper-direct\.apk/);
+  assert.equal(getRes.headers.get("Cache-Control"), "private, no-store");
+  assert.equal(await getRes.text(), "fake-apk-bytes");
+
+  const headRes = await worker.fetch(new Request(url, { method: "HEAD" }), dlEnv);
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.headers.get("Content-Length"), String(apkBytes.length));
+
+  const bad = new URL(url); bad.searchParams.set("t", "0".repeat(32));
+  assert.equal((await worker.fetch(new Request(bad), dlEnv)).status, 403);
+  const unknownOrderUrl = await signedDownloadUrl(dlEnv, "no-such-order");
+  assert.equal((await worker.fetch(new Request(unknownOrderUrl), dlEnv)).status, 404);
+  assert.equal((await worker.fetch(new Request(url), { ...dlEnv, DOWNLOAD_BUCKET: null })).status, 503);
+
+  // A revoked/refunded order cannot be downloaded anymore.
+  env.AUTH_DB.exec("UPDATE activation_codes SET revoked_at = ? WHERE order_id = ?", Date.now(), order.out_trade_no);
+  assert.equal((await worker.fetch(new Request(url), dlEnv)).status, 403);
 });
 
 test("reconciliation and webhook no-op gracefully before Afdian secrets are configured", async () => {

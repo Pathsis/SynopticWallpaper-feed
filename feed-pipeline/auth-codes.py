@@ -53,9 +53,10 @@ def sql_escape(text: str) -> str:
     return text.replace("'", "''")
 
 
-def build_rows(count: int, plan: str, days: int | None, max_devices: int, note: str, email_hash_value: str | None = None):
+def build_rows(count: int, plan: str, days: int | None, max_devices: int, note: str, email_hash_value: str | None = None, license_days: int = 0):
     now_ms = int(time.time() * 1000)
     expires_at = now_ms + days * 86_400_000 if days and days > 0 else None
+    duration_days = license_days if license_days and license_days > 0 else None
     rows = []
     for _ in range(count):
         code = generate_code()
@@ -68,6 +69,7 @@ def build_rows(count: int, plan: str, days: int | None, max_devices: int, note: 
                 "plan": plan,
                 "max_devices": max_devices,
                 "expires_at": expires_at,
+                "license_days": duration_days,
                 "note": note,
                 "email_hash": email_hash_value,
                 "created_at": now_ms,
@@ -84,11 +86,14 @@ def to_sql(rows) -> str:
         email_hash_sql = "NULL"
         if row.get("email_hash"):
             email_hash_sql = "'" + sql_escape(row["email_hash"]) + "'"
+        license_days_sql = "NULL"
+        if row.get("license_days"):
+            license_days_sql = str(int(row["license_days"]))
         lines.append(
             "INSERT INTO activation_codes "
-            "(id, code_hash, plan, max_devices, expires_at, revoked_at, email_hash, note, created_at) "
+            "(id, code_hash, plan, max_devices, expires_at, license_days, revoked_at, email_hash, note, created_at) "
             f"VALUES ('{sql_escape(row['id'])}', '{row['hash']}', '{sql_escape(row['plan'])}', "
-            f"{row['max_devices']}, {expires}, NULL, {email_hash_sql}, {note}, {row['created_at']});"
+            f"{row['max_devices']}, {expires}, {license_days_sql}, NULL, {email_hash_sql}, {note}, {row['created_at']});"
         )
     return "\n".join(lines) + ("\n" if lines else "")
 
@@ -97,7 +102,7 @@ def write_csv(rows, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["code", "id", "plan", "max_devices", "expires_at", "note", "email"])
+        writer.writerow(["code", "id", "plan", "max_devices", "expires_at", "note", "email", "license_days"])
         for row in rows:
             expires = (
                 datetime.fromtimestamp(row["expires_at"] / 1000, tz=timezone.utc).isoformat()
@@ -107,7 +112,7 @@ def write_csv(rows, path: Path) -> None:
             writer.writerow(
                 [
                     row["code"], row["id"], row["plan"], row["max_devices"], expires, row["note"],
-                    row.get("email") or "",
+                    row.get("email") or "", row.get("license_days") or "",
                 ]
             )
 
@@ -116,7 +121,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--count", type=int, default=1)
     parser.add_argument("--plan", default="pro")
-    parser.add_argument("--days", type=int, default=0, help="0 = never expires")
+    parser.add_argument("--days", type=int, default=0, help="absolute days from issuance; 0 = never expires")
+    parser.add_argument("--license-days", type=int, default=0, help=">0 = license duration counted from first activation (implies expires_at NULL at issuance)")
     parser.add_argument("--max-devices", type=int, default=1)
     parser.add_argument("--note", default="")
     parser.add_argument("--email", default="", help="pre-bind this buyer email (requires --count 1 and AUTH_EMAIL_SECRET or AUTH_JWT_SECRET env)")
@@ -126,6 +132,10 @@ def main(argv=None) -> int:
         parser.error("--count must be between 1 and 100000")
     if args.max_devices < 1 or args.max_devices > 20:
         parser.error("--max-devices must be between 1 and 20")
+    if args.license_days < 0:
+        parser.error("--license-days must be >= 0")
+    if args.license_days > 0 and args.days > 0:
+        parser.error("--license-days and --days are mutually exclusive")
     email = normalize_email(args.email)
     email_hash_value = None
     if email:
@@ -137,7 +147,7 @@ def main(argv=None) -> int:
         if not secret:
             parser.error("--email requires AUTH_EMAIL_SECRET or AUTH_JWT_SECRET in the environment")
         email_hash_value = email_hash(email, secret)
-    rows = build_rows(args.count, args.plan, args.days, args.max_devices, args.note, email_hash_value)
+    rows = build_rows(args.count, args.plan, args.days, args.max_devices, args.note, email_hash_value, args.license_days)
     if email:
         for row in rows:
             row["email"] = email
