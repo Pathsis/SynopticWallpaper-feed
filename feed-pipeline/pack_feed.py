@@ -51,9 +51,9 @@ except ImportError:
 
 # Legacy East Asia domain kept as the default region for old clients and direct fetchers.
 LON_MIN = 45.0
-LON_MAX = 152.0
+LON_MAX = 160.0
 LAT_MIN = 0.0
-LAT_MAX = 62.0
+LAT_MAX = 70.0
 
 REGIONS: dict[str, dict[str, Any]] = {
     "east-asia": {
@@ -64,39 +64,39 @@ REGIONS: dict[str, dict[str, Any]] = {
     "north-america": {
         "id": "north-america",
         "label": "North America",
-        # Covers Canada, the contiguous US, Mexico and the Caribbean at the same 0.25° GFS grid.
-        "bounds": {"lonMin": -170.0, "lonMax": -50.0, "latMin": 5.0, "latMax": 75.0},
+        # Covers Bering Strait/Chukotka (155E = -205), Alaska, Canada, contiguous US, Mexico
+        # and the Caribbean up to 80N so 3D orbital views never clip NW/Arctic edges.
+        "bounds": {"lonMin": -205.0, "lonMax": -45.0, "latMin": 5.0, "latMax": 80.0},
     },
     "europe": {
         "id": "europe",
         "label": "Europe",
-        "bounds": {"lonMin": -15.0, "lonMax": 45.0, "latMin": 30.0, "latMax": 72.0},
+        "bounds": {"lonMin": -45.0, "lonMax": 65.0, "latMin": 28.0, "latMax": 80.0},
     },
     "oceania": {
         "id": "oceania",
         "label": "Oceania",
-        "bounds": {"lonMin": 105.0, "lonMax": 180.0, "latMin": -50.0, "latMax": 0.0},
+        # Extends west to 92E (Perth) and east across 180 to 190 (170W, Auckland/Fiji).
+        "bounds": {"lonMin": 92.0, "lonMax": 190.0, "latMin": -55.0, "latMax": 0.0},
     },
     "southeast-asia": {
         "id": "southeast-asia",
         "label": "Southeast Asia",
-        # Indochina, Malay Archipelago, Philippines and enough sea margin for portrait framing
-        # (including Indonesia south of the equator).
-        "bounds": {"lonMin": 88.0, "lonMax": 146.0, "latMin": -30.0, "latMax": 26.0},
+        # Indochina, Malay Archipelago, Philippines and enough margin for portrait & 3D framing
+        # (including Indonesia south of the equator and southern China north of Manila).
+        "bounds": {"lonMin": 78.0, "lonMax": 150.0, "latMin": -30.0, "latMax": 38.0},
     },
     "mediterranean": {
         "id": "mediterranean",
         "label": "Mediterranean",
-        # The land framing region is 12W-42E / 22-46N, but the data shard extends well beyond
-        # it (to 20W-50E / 5-60N) so a portrait wallpaper frame never clamps/paints edge-row
-        # vertical streaks above 46N or below 22N.
-        "bounds": {"lonMin": -20.0, "lonMax": 50.0, "latMin": 5.0, "latMax": 60.0},
+        # Generous Atlantic/European margins for portrait and 3D orbital framing around Lisbon/Rome.
+        "bounds": {"lonMin": -38.0, "lonMax": 54.0, "latMin": 5.0, "latMax": 66.0},
     },
     "central-asia": {
         "id": "central-asia",
         "label": "Central Asia",
-        # Framing is ~45-100E / 32-58N; the shard has generous portrait-frame margins.
-        "bounds": {"lonMin": 35.0, "lonMax": 105.0, "latMin": 12.0, "latMax": 68.0},
+        # Framing is ~45-100E / 32-58N; widened west to 20E and north to 74N for Baku/Astana 3D views.
+        "bounds": {"lonMin": 20.0, "lonMax": 110.0, "latMin": 12.0, "latMax": 74.0},
     },
 }
 # Production deployment configuration (see README.md / feed-pipeline/README.md).

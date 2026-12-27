@@ -288,5 +288,26 @@ class MrmsMidnightTest(unittest.TestCase):
                          [t.strftime("%Y-%m-%dT%H:%M") for t in times])
 
 
+class AntimeridianCropTest(unittest.TestCase):
+    def test_crop_domain_wraps_north_america_and_oceania(self):
+        # Global 1-degree north-first grid: value = lat * 1000 + lon (in 0..359)
+        ny, nx = 181, 360
+        lats = np.linspace(90.0, -90.0, ny)[:, None]
+        for lon1 in (0.0, -180.0):
+            lons = np.array([((lon1 + i + 360.0) % 360.0) for i in range(nx)])[None, :]
+            grid = lats * 1000.0 + lons
+            # North America widened: -205..-45, 5..80 (155E..315E)
+            na = pf.crop_domain(grid, 90.0, lon1, 1.0, 1.0, pf.region_bounds_tuple("north-america"))
+            self.assertEqual((76, 161), na.shape)
+            self.assertAlmostEqual(80 * 1000.0 + 155.0, float(na[0, 0]), places=3)
+            self.assertAlmostEqual(80 * 1000.0 + 180.0, float(na[0, 25]), places=3)
+            self.assertAlmostEqual(5 * 1000.0 + 315.0, float(na[-1, -1]), places=3)
+            # Oceania widened: 92..190, -55..0 (92E..170W)
+            oc = pf.crop_domain(grid, 90.0, lon1, 1.0, 1.0, pf.region_bounds_tuple("oceania"))
+            self.assertEqual((56, 99), oc.shape)
+            self.assertAlmostEqual(0 * 1000.0 + 92.0, float(oc[0, 0]), places=3)
+            self.assertAlmostEqual(-55 * 1000.0 + 190.0, float(oc[-1, -1]), places=3)
+
+
 if __name__ == "__main__":
     unittest.main()
