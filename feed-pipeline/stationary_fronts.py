@@ -12,7 +12,7 @@ works at 850 hPa, some 1500 m up, on the equivalent potential temperature (heat 
    moist air on its warm side, and still a large difference 400 km to either side. The last one is what
    tells a front from a typhoon, which has a sharp edge too but is moist all round.
 
-Checked day by day against the hand-drawn charts of the Japan Meteorological Agency (May to September 2025
+Checked day by day against the hand-drawn charts of the Japan Meteorological Agency (1 May to 20 July 2025
 and 2026). On 98 days not used for choosing the settings, the middle of the longest line lay within
 250 km of a front of theirs 44 times and missed it 5 times; on 41 days there was a front and no line.
 West of 105° E those charts end and the ground reaches 850 hPa: nothing is reported there.
@@ -242,6 +242,23 @@ def find(lon_min: float, lat_min: float, now: dict[str, np.ndarray], before: dic
 
 
 def clip_west(line: np.ndarray, west: float = WEST) -> np.ndarray | None:
-    """The part of a line east of `west`, or None where too little is left."""
-    kept = line[line[:, 0] >= west]
-    return kept if len(kept) > 1 and length_km(kept) >= LONG_KM * 0.6 else None
+    """The longest contiguous part of a line east of `west`, or None where too little is left."""
+    mask = line[:, 0] >= west
+    best: np.ndarray | None = None
+    best_len = 0.0
+    i = 0
+    n = len(line)
+    while i < n:
+        if not mask[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and mask[j + 1]:
+            j += 1
+        piece = line[i : j + 1]
+        if len(piece) > 1:
+            piece_len = length_km(piece)
+            if piece_len > best_len:
+                best, best_len = piece, piece_len
+        i = j + 1
+    return best if best is not None and best_len >= LONG_KM * 0.6 else None

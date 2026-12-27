@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -101,8 +102,6 @@ REGIONS: dict[str, dict[str, Any]] = {
 }
 # Production deployment configuration (see README.md / feed-pipeline/README.md).
 # Secrets are supplied only by GitHub Actions repository secrets; never put secret keys here.
-PRODUCTION_FEED_PUBLIC_URL = "https://feed.pathos.page"
-PRODUCTION_R2_BUCKET = "synopticwallaper-feed"
 # Required GitHub Actions secrets on Pathsis/SynopticWallpaper-feed:
 # FEED_PUBLIC_BASE_URL, R2_ENDPOINT, R2_BUCKET, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY
 
@@ -281,6 +280,30 @@ def http_head_ok(url: str, timeout: int = 10) -> bool:
         return False
 
 
+MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024
+
+
+def read_response_bytes(
+    response: requests.Response,
+    url: str,
+    timeout: float,
+    max_bytes: int = MAX_DOWNLOAD_BYTES,
+    deadline: float | None = None,
+) -> bytes:
+    """Reads a streaming response under a wall-clock deadline and size cap; caller closes response."""
+    end = time.monotonic() + max(1.0, timeout) if deadline is None else deadline
+    buf = bytearray()
+    for chunk in response.iter_content(chunk_size=64 * 1024):
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if time.monotonic() > end:
+            raise requests.Timeout(f"Timed out reading {url} after {timeout}s")
+        if len(buf) > max_bytes:
+            raise RuntimeError(f"Download too large for {url}")
+    return bytes(buf)
+
+
 def http_get_bytes(url: str, byte_range: tuple[int, int | None] | None = None, timeout: int = 30) -> bytes:
     headers: dict[str, str] = {}
     if byte_range is not None:
@@ -298,16 +321,7 @@ def http_get_bytes(url: str, byte_range: tuple[int, int | None] | None = None, t
             raise RuntimeError(f"Expected HTTP 206 for ranged GET {url}, got {r.status_code}")
         if byte_range is None and r.status_code != 200:
             raise RuntimeError(f"Expected HTTP 200 for {url}, got {r.status_code}")
-        buf = bytearray()
-        for chunk in r.iter_content(chunk_size=64 * 1024):
-            if not chunk:
-                continue
-            buf.extend(chunk)
-            if time.monotonic() > deadline:
-                raise requests.Timeout(f"Timed out reading {url} after {timeout}s")
-            if len(buf) > 128 * 1024 * 1024:
-                raise RuntimeError(f"Download too large for {url}")
-        return bytes(buf)
+        return read_response_bytes(r, url, timeout, deadline=deadline)
 
 
 def r2_configured() -> bool:
@@ -484,16 +498,18 @@ def load_remote_json(rel_key: str, state_url: str | None) -> dict[str, Any] | No
         return json.loads(raw.decode("utf-8"))
     if state_url:
         url = state_url.rstrip("/") + "/" + rel_key.lstrip("/")
+        deadline = time.monotonic() + 15
         try:
-            r = SESSION.get(url, timeout=15)
+            with SESSION.get(url, timeout=(8, 15), stream=True) as r:
+                if r.status_code == 404:
+                    return None
+                if r.status_code != 200:
+                    raise RuntimeError(f"State URL {url} returned HTTP {r.status_code}")
+                raw = read_response_bytes(r, url, 15, deadline=deadline)
         except requests.RequestException as exc:
             raise RuntimeError(f"State URL read failed for {url}: {exc}") from exc
-        if r.status_code == 404:
-            return None
-        if r.status_code != 200:
-            raise RuntimeError(f"State URL {url} returned HTTP {r.status_code}")
         print(f"[state] Loaded remote manifest from {url}")
-        return r.json()
+        return json.loads(raw.decode("utf-8"))
     return None
 
 
@@ -773,12 +789,23 @@ def pack_gfs_layer(
     next_expected = cycle_dt + timedelta(hours=10, minutes=15)
 
     existing_fhrs = [f.get("fhr") for f in (existing_layer or {}).get("frames", [])]
-    if not force and existing_layer and existing_layer.get("version") == version and \
-        existing_layer.get("bounds") == region_bounds(region) and all(
-        fhr in existing_fhrs for fhr in GFS_FHRS
-    ):
-        print(f"[gfs:{region}] Already up to date at {version}; skipping download")
-        return existing_layer, [], False
+    same_cycle = bool(
+        existing_layer
+        and existing_layer.get("version") == version
+        and existing_layer.get("bounds") == region_bounds(region)
+        and all(fhr in existing_fhrs for fhr in GFS_FHRS)
+    )
+    if not force and same_cycle:
+        if existing_layer.get("pm25Available", True):
+            print(f"[gfs:{region}] Already up to date at {version}; skipping download")
+            return existing_layer, [], False
+        # The previous pack had to zero-fill PM2.5. Probe one frame's GEFS field before
+        # re-downloading the whole GFS cycle; once it is reachable, repack and fill it in.
+        probe_dt = cycle_dt + timedelta(hours=GFS_FHRS[0])
+        if fetch_gefs_pm25_slice(probe_dt, region) is None:
+            print(f"[gfs:{region}] {version} is waiting for GEFS PM2.5; keeping existing layer")
+            return existing_layer, [], False
+        print(f"[gfs:{region}] GEFS PM2.5 is back; repacking {version} to fill missing aerosol data")
 
     print(f"[gfs:{region}] New cycle detected: {version} -> packing fhrs {GFS_FHRS}")
     wanted = {
@@ -792,41 +819,48 @@ def pack_gfs_layer(
 
     written_files: list[Path] = []
     frames_meta: list[dict[str, Any]] = []
+    pm25_available = True
     rel_dir = Path("gfs") / region / version
     (out_dir / rel_dir).mkdir(parents=True, exist_ok=True)
 
     region_tuple = region_bounds_tuple(region)
-    for fhr in GFS_FHRS:
-        global_fields = fetch_gfs_fields_for_fhr(c_date, c_hour, fhr, wanted)
-        fields: dict[str, np.ndarray] = {}
-        for field_key, (vals, north_lat, lon1, di, dj, _ni, _nj) in global_fields.items():
-            fields[field_key] = crop_domain(vals, north_lat, lon1, di, dj, region_tuple)
+    try:
+        for fhr in GFS_FHRS:
+            global_fields = fetch_gfs_fields_for_fhr(c_date, c_hour, fhr, wanted)
+            fields: dict[str, np.ndarray] = {}
+            for field_key, (vals, north_lat, lon1, di, dj, _ni, _nj) in global_fields.items():
+                fields[field_key] = crop_domain(vals, north_lat, lon1, di, dj, region_tuple)
 
-        valid_dt = cycle_dt + timedelta(hours=fhr)
-        pm25 = fetch_gefs_pm25_slice(valid_dt, region)
-        if pm25 is None or pm25.shape != fields["TMP:2 m above ground"].shape:
-            pm25 = np.zeros_like(fields["TMP:2 m above ground"], dtype=np.float32)
+            valid_dt = cycle_dt + timedelta(hours=fhr)
+            pm25 = fetch_gefs_pm25_slice(valid_dt, region)
+            if pm25 is None or pm25.shape != fields["TMP:2 m above ground"].shape:
+                pm25 = np.zeros_like(fields["TMP:2 m above ground"], dtype=np.float32)
+                pm25_available = False
 
-        png_bytes = encode_gfs_3panel_png(
-            temp_k=fields["TMP:2 m above ground"],
-            pres_pa=fields["PRMSL:mean sea level"],
-            u_ms=fields["UGRD:10 m above ground"],
-            v_ms=fields["VGRD:10 m above ground"],
-            refc_dbz=fields["REFC:entire atmosphere"],
-            prate_kg=fields["PRATE:surface"],
-            pm25_ugm3=pm25,
-        )
-        rel_path = f"gfs/{region}/{version}/f{fhr:03d}.png"
-        dst = out_dir / rel_path
-        dst.write_bytes(png_bytes)
-        written_files.append(dst)
-        frames_meta.append({
-            "fhr": fhr,
-            "validUtc": iso_utc(valid_dt),
-            "file": rel_path,
-            "bytes": len(png_bytes),
-        })
-        print(f"[gfs:{region}] Packed {rel_path} ({len(png_bytes) // 1024} KB)")
+            png_bytes = encode_gfs_3panel_png(
+                temp_k=fields["TMP:2 m above ground"],
+                pres_pa=fields["PRMSL:mean sea level"],
+                u_ms=fields["UGRD:10 m above ground"],
+                v_ms=fields["VGRD:10 m above ground"],
+                refc_dbz=fields["REFC:entire atmosphere"],
+                prate_kg=fields["PRATE:surface"],
+                pm25_ugm3=pm25,
+            )
+            rel_path = f"gfs/{region}/{version}/f{fhr:03d}.png"
+            dst = out_dir / rel_path
+            dst.write_bytes(png_bytes)
+            written_files.append(dst)
+            frames_meta.append({
+                "fhr": fhr,
+                "validUtc": iso_utc(valid_dt),
+                "file": rel_path,
+                "bytes": len(png_bytes),
+            })
+            print(f"[gfs:{region}] Packed {rel_path} ({len(png_bytes) // 1024} KB)")
+    except Exception:
+        for f in written_files:
+            f.unlink(missing_ok=True)
+        raise
 
     missing_fhrs = [fhr for fhr in GFS_FHRS if fhr not in [f.get("fhr") for f in frames_meta]]
     if missing_fhrs:
@@ -845,6 +879,7 @@ def pack_gfs_layer(
         "nextExpectedAt": iso_utc(next_expected),
         "region": region,
         "bounds": region_bounds(region),
+        "pm25Available": pm25_available,
         "ranges": {
             "tempC": [T_MIN, T_MAX],
             "pressureHpa": [P_MIN, P_MAX],
@@ -898,8 +933,9 @@ def fetch_fronts_fields(cycle: datetime, fhr: int, wanted: dict[str, str]) -> di
         if len(parts) < 6:
             continue
         name = wanted.get(f"{parts[3]}:{parts[4]}") or wanted.get(f"{parts[3]}:{parts[4]}:{parts[5]}")
-        if name and name not in ranges:
-            end = int(lines[i + 1][1]) - 1 if i + 1 < len(lines) and len(lines[i + 1]) > 1 else None
+        if name and name not in ranges and parts[1].isdigit():
+            next_parts = lines[i + 1] if i + 1 < len(lines) else []
+            end = int(next_parts[1]) - 1 if len(next_parts) > 1 and next_parts[1].isdigit() else None
             ranges[name] = (int(parts[1]), end)
     missing = set(wanted.values()) - set(ranges)
     if missing:
@@ -988,7 +1024,6 @@ def ecmwf_bundle_path(run_dt: datetime, step_h: int) -> str:
 
 _ECMWF_PROBE_CACHE: dict[str, tuple[datetime, int] | None] = {}
 _ECMWF_INDEX_CACHE: dict[str, bytes | None] = {}
-_ECMWF_2T_FIELD_CACHE: dict[tuple[datetime, int], tuple[np.ndarray, float, float, float, float, int, int] | None] = {}
 _ECMWF_PARAM_FIELD_CACHE: dict[tuple[datetime, int, str], tuple[np.ndarray, float, float, float, float, int, int] | None] = {}
 _ECMWF_INDEX_TEXT_CACHE: dict[tuple[datetime, int], str | None] = {}
 
@@ -1003,38 +1038,47 @@ def fetch_ecmwf_with_fallback(
 
     A bundle that is not published (403/404/410) returns None at once. The mirrors throttle
     anonymous clients on and off (HTTP 503 "SlowDown", 429); bounded retries keep a single slow
-    upstream from blocking the shared radar/models workflow queue for many minutes.
+    upstream from blocking the shared radar/models workflow queue for many minutes. Each attempt
+    uses a total wall-clock deadline and preserves the largest Retry-After across mirrors.
     """
     headers = {"Range": f"bytes={byte_range[0]}-{byte_range[0] + byte_range[1] - 1}"} if byte_range else {}
     for attempt in range(max_attempts):
         throttled = False
+        wait = min(6.0, 1.5 * (attempt + 1))
+        retry_after_wait = 0.0
         for base in (ECMWF_CLOUDFRONT, ECMWF_S3):
             host = base.split("//", 1)[1].split("/", 1)[0]
             url = f"{base}/{bundle_rel}"
-            wait = min(6.0, 1.5 * (attempt + 1))
+            deadline = time.monotonic() + max(1, request_timeout)
             try:
-                r = SESSION.get(url, headers=headers, timeout=request_timeout)
+                with SESSION.get(
+                    url,
+                    headers=headers,
+                    timeout=(min(8, max(1, request_timeout)), max(1, request_timeout)),
+                    stream=True,
+                ) as r:
+                    if r.status_code in (403, 404, 410):
+                        continue
+                    if (byte_range is not None and r.status_code == 206) or (byte_range is None and r.status_code == 200):
+                        return read_response_bytes(
+                            r, url, request_timeout, max_bytes=64 * 1024 * 1024, deadline=deadline
+                        )
+                    print(f"[ecmwf] {host} HTTP {r.status_code} for {bundle_rel}")
+                    if r.status_code in (429, 503) or r.status_code >= 500:
+                        throttled = True
+                        retry_after = r.headers.get("Retry-After")
+                        if retry_after:
+                            try:
+                                retry_after_wait = max(retry_after_wait, min(10.0, max(1.0, float(retry_after))))
+                            except ValueError:
+                                pass
             except requests.RequestException as exc:
                 print(f"[ecmwf] {host}: {exc}")
                 throttled = True
-                continue
-            if r.status_code in (403, 404, 410):
-                continue
-            if (byte_range is not None and r.status_code == 206) or (byte_range is None and r.status_code == 200):
-                return r.content
-            print(f"[ecmwf] {host} HTTP {r.status_code} for {bundle_rel}")
-            if r.status_code in (429, 503) or r.status_code >= 500:
-                throttled = True
-                retry_after = r.headers.get("Retry-After")
-                if retry_after:
-                    try:
-                        wait = min(10.0, max(1.0, float(retry_after)))
-                    except ValueError:
-                        pass
         if not throttled:
             return None
         if attempt + 1 < max_attempts:
-            time.sleep(wait)
+            time.sleep(max(wait, retry_after_wait))
     return None
 
 
@@ -1071,29 +1115,8 @@ def fetch_ecmwf_index_text(found_run: datetime, step_h: int) -> str | None:
 
 
 def fetch_ecmwf_2t_global(found_run: datetime, step_h: int) -> tuple[np.ndarray, float, float, float, float, int, int] | None:
-    cache_key = (found_run, step_h)
-    if cache_key in _ECMWF_2T_FIELD_CACHE:
-        return _ECMWF_2T_FIELD_CACHE[cache_key]
-    idx_text = fetch_ecmwf_index_text(found_run, step_h)
-    if idx_text is None:
-        _ECMWF_2T_FIELD_CACHE[cache_key] = None
-        return None
-    located = locate_ecmwf_2t(idx_text)
-    if located is None:
-        _ECMWF_2T_FIELD_CACHE[cache_key] = None
-        return None
-    bundle = ecmwf_bundle_path(found_run, step_h)
-    grib_bytes = fetch_ecmwf_with_fallback(f"{bundle}.grib2", byte_range=located)
-    if grib_bytes is None:
-        _ECMWF_2T_FIELD_CACHE[cache_key] = None
-        return None
-    try:
-        decoded = decode_grib2_message(grib_bytes)
-    except Exception as exc:
-        print(f"[ecmwf] Decode failed for {bundle} 2t: {exc}")
-        decoded = None
-    _ECMWF_2T_FIELD_CACHE[cache_key] = decoded
-    return decoded
+    # Share the per-parameter cache with ecmwfModel so the global 2t field is downloaded/decoded once.
+    return fetch_ecmwf_param_global(found_run, step_h, "2t")
 
 
 def fetch_ecmwf_param_global(found_run: datetime, step_h: int, param: str) -> tuple[np.ndarray, float, float, float, float, int, int] | None:
@@ -1397,9 +1420,20 @@ def mrms_list_recent(now: datetime) -> list[tuple[int, str]]:
     dates = [now.strftime("%Y%m%d"), (now - timedelta(days=1)).strftime("%Y%m%d")]
     keys: list[str] = []
     for date_str in dates:
-        url = f"{MRMS_BUCKET}/?list-type=2&prefix={MRMS_PREFIX}/{date_str}/&max-keys=1000"
-        xml = http_get_bytes(url, timeout=20).decode("utf-8", errors="replace")
-        keys.extend(re.findall(r"<Key>(.*?)</Key>", xml))
+        token: str | None = None
+        for _page in range(20):  # bounded pagination even if a bucket keeps reporting IsTruncated
+            extra = f"&continuation-token={urllib.parse.quote(token, safe='')}" if token else ""
+            url = f"{MRMS_BUCKET}/?list-type=2&prefix={MRMS_PREFIX}/{date_str}/&max-keys=1000{extra}"
+            xml = http_get_bytes(url, timeout=20).decode("utf-8", errors="replace")
+            keys.extend(re.findall(r"<Key>(.*?)</Key>", xml))
+            if not re.search(r"<IsTruncated>\s*true\s*</IsTruncated>", xml, re.IGNORECASE):
+                break
+            next_token = re.search(r"<NextContinuationToken>(.*?)</NextContinuationToken>", xml, re.IGNORECASE)
+            if not next_token:
+                break
+            token = next_token.group(1)
+        else:
+            print(f"[radarUs] MRMS listing reached page cap for {date_str}; using collected keys")
     entries: list[tuple[int, str]] = []
     pat = re.compile(r"_(\d{8})-(\d{6})\.grib2\.gz$")
     for key in set(keys):
@@ -1495,13 +1529,17 @@ def pack_radar_mrms_layer(
         print("[radarUs] MRMS listing empty; keeping existing")
         return existing_layer, [], False
     version = str(recent[-1][0])
-    if not force and existing_layer and existing_layer.get("version") == version:
-        print(f"[radarUs] Already up to date at {version}; skipping")
-        return existing_layer, [], False
     existing_regions = (existing_layer or {}).get("regions") or []
     existing_by_time = {
         int(f["time"]): f for f in (existing_regions[0].get("frames", []) if existing_regions else []) if "time" in f
     }
+    expected_times = [int(ts) for ts, _ in recent]
+    have_all_frames = all(
+        ts in existing_by_time and existing_by_time[ts].get("file") for ts in expected_times
+    )
+    if not force and existing_layer and existing_layer.get("version") == version and have_all_frames:
+        print(f"[radarUs] Already up to date at {version}; skipping")
+        return existing_layer, [], False
     (out_dir / "radar" / "north-america-us").mkdir(parents=True, exist_ok=True)
     written_files: list[Path] = []
     frames_meta: list[dict[str, Any]] = []
@@ -1700,7 +1738,7 @@ def pack_hrrr_layer(
         print("[hrrr] No HRRR cycle available; keeping existing")
         return existing_layer, [], False
     run_dt, base_url = probed
-    # v2 suffix forces clients and R2 paths to refresh the earlier HRRR frames that had
+    # v3 suffix forces clients and R2 paths to refresh the earlier HRRR frames that had
     # out-of-native-grid zero-fill artifacts in the southeast/east corners.
     version = run_dt.strftime("%Y%m%d_%H") + "v3"
     if not force and existing_layer and existing_layer.get("version") == version and all(
@@ -1825,7 +1863,10 @@ def pack_dwd_rv_frame_png(h5_bytes: bytes) -> bytes | None:
                 break
         if member is None:
             return None
-        raw_h5 = tf.extractfile(member).read()
+        extracted = tf.extractfile(member)
+        if extracted is None:
+            return None
+        raw_h5 = extracted.read()
     import h5py
     with h5py.File(io.BytesIO(raw_h5), "r") as f:
         data = f["dataset1/data1/data"][:]
@@ -1892,13 +1933,17 @@ def pack_radar_dwd_layer(
         print("[radarEu] No DWD RV files found; keeping existing")
         return existing_layer, [], False
     version = str(recent[-1][0])
-    if not force and existing_layer and existing_layer.get("version") == version:
-        print(f"[radarEu] Already up to date at {version}; skipping")
-        return existing_layer, [], False
     existing_regions = (existing_layer or {}).get("regions") or []
     existing_by_time = {
         int(f["time"]): f for f in (existing_regions[0].get("frames", []) if existing_regions else []) if "time" in f
     }
+    expected_times = [int(ts) for ts, _ in recent]
+    have_all_frames = all(
+        ts in existing_by_time and existing_by_time[ts].get("file") for ts in expected_times
+    )
+    if not force and existing_layer and existing_layer.get("version") == version and have_all_frames:
+        print(f"[radarEu] Already up to date at {version}; skipping")
+        return existing_layer, [], False
     (out_dir / "radar" / "europe-dwd").mkdir(parents=True, exist_ok=True)
     written_files: list[Path] = []
     frames_meta: list[dict[str, Any]] = []
@@ -1960,6 +2005,8 @@ def stitch_rainviewer_frame(host: str, frame_path: str, cfg: dict[str, Any]) -> 
     zoom = cfg["zoom"]
     tiles_xy = [(col, row, tx, ty) for row, ty in enumerate(ys) for col, tx in enumerate(xs)]
     thread_local = threading.local()
+    sessions: list[requests.Session] = []
+    sessions_lock = threading.Lock()
 
     def tile_session() -> requests.Session:
         sess = getattr(thread_local, "session", None)
@@ -1967,6 +2014,8 @@ def stitch_rainviewer_frame(host: str, frame_path: str, cfg: dict[str, Any]) -> 
             sess = requests.Session()
             sess.headers.update({"User-Agent": "SynopticWallpaperFeedPacker/1.0"})
             thread_local.session = sess
+            with sessions_lock:
+                sessions.append(sess)
         return sess
 
     def fetch_tile(item: tuple[int, int, int, int]) -> tuple[int, int, str, bytes | None]:
@@ -1979,16 +2028,26 @@ def stitch_rainviewer_frame(host: str, frame_path: str, cfg: dict[str, Any]) -> 
                 last_error = "stitch_budget_exhausted"
                 break
             timeout = 15.0 if remaining is None else max(1.0, min(15.0, remaining))
+            deadline = time.monotonic() + timeout
             try:
-                response = tile_session().get(url, timeout=timeout)
-                if response.status_code == 200 and response.content:
-                    return col, row, "ok", response.content
-                last_error = f"HTTP {response.status_code}"
-                # RainViewer's public tile cache rate-limits bursts; back off and retry.
-                if response.status_code not in (429, 500, 502, 503, 504) and response.status_code != 404:
-                    break
+                with tile_session().get(url, timeout=timeout, stream=True) as response:
+                    if response.status_code == 200:
+                        content = read_response_bytes(
+                            response, url, timeout, max_bytes=16 * 1024 * 1024, deadline=deadline
+                        )
+                        if content:
+                            return col, row, "ok", content
+                        last_error = "empty"
+                    else:
+                        last_error = f"HTTP {response.status_code}"
+                        # RainViewer's public tile cache rate-limits bursts; back off and retry.
+                        if response.status_code not in (429, 500, 502, 503, 504) and response.status_code != 404:
+                            break
             except requests.RequestException as exc:
                 last_error = type(exc).__name__
+            except RuntimeError as exc:
+                last_error = str(exc)[:60]
+                break
             if attempt < 3:
                 delay = 0.8 * (2 ** attempt) + 0.15 * (col + row + tx + ty) % 0.7
                 remaining = radar_stitch_remaining()
@@ -1999,8 +2058,15 @@ def stitch_rainviewer_frame(host: str, frame_path: str, cfg: dict[str, Any]) -> 
                 time.sleep(delay)
         return col, row, last_error, None
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        results = list(pool.map(fetch_tile, tiles_xy))
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(fetch_tile, tiles_xy))
+    finally:
+        # Close every per-thread session (and the responses inside them) after the pool exits.
+        for sess in sessions:
+            sess.close()
+        if hasattr(thread_local, "session"):
+            del thread_local.session
 
     failed = [(col, row, err) for col, row, err, b in results if b is None]
     if failed:
@@ -2078,15 +2144,21 @@ def pack_radar_layer(
         r.get("id"): r for r in (existing_layer or {}).get("regions", []) if isinstance(r, dict) and r.get("id")
     }
 
-    def slot_has_latest(sid: str) -> bool:
+    recent_times = [int(item["time"]) for item in recent]
+
+    def slot_has_all_frames(sid: str) -> bool:
         frames = (existing_regions.get(sid) or {}).get("frames") or []
-        return any(isinstance(f, dict) and f.get("time") == latest_time for f in frames)
+        present = {
+            int(f["time"]) for f in frames
+            if isinstance(f, dict) and "time" in f and f.get("file")
+        }
+        return all(ts in present for ts in recent_times)
 
     if (
         not force
         and existing_layer
         and existing_layer.get("version") == version
-        and all(slot_has_latest(sid) for sid in slot_ids)
+        and all(slot_has_all_frames(sid) for sid in slot_ids)
     ):
         print(f"[radar:{region}] Already up to date at {version}; skipping tile stitching")
         return existing_layer, [], False
@@ -2283,6 +2355,10 @@ def parse_nmc_view(raw_text: str) -> dict[str, Any] | None:
     }
 
 
+_TYPHOON_FETCH_CACHE: tuple[float, list[dict[str, Any]], bytes, str] | None = None
+_TYPHOON_FETCH_CACHE_TTL_SECONDS = 120
+
+
 def pack_typhoons_layer(
     now: datetime,
     existing_layer: dict[str, Any] | None,
@@ -2290,39 +2366,45 @@ def pack_typhoons_layer(
     force: bool,
     region: str = DEFAULT_REGION,
 ) -> tuple[dict[str, Any] | None, list[Path], bool]:
+    global _TYPHOON_FETCH_CACHE
     if region not in (DEFAULT_REGION, "southeast-asia"):
         return existing_layer, [], False
-    list_raw = http_get_bytes(NMC_TYPHOON_LIST, timeout=12).decode("utf-8", errors="replace")
-    list_obj = unwrap_jsonp(list_raw)
-    if "typhoonList" not in list_obj or not isinstance(list_obj.get("typhoonList"), list):
-        print("[typhoons] NMC list response has no typhoonList; keeping existing layer")
-        return existing_layer, [], False
-    ty_list = list_obj["typhoonList"]
-    active_ids = [
-        str(item[0]).strip()
-        for item in ty_list
-        if isinstance(item, list) and len(item) > 7 and str(item[7]).lower() == "start" and str(item[0]).strip()
-    ][:4]
+    cached = _TYPHOON_FETCH_CACHE
+    if cached is not None and time.monotonic() - cached[0] < _TYPHOON_FETCH_CACHE_TTL_SECONDS:
+        tracks, payload, digest = cached[1], cached[2], cached[3]
+    else:
+        list_raw = http_get_bytes(NMC_TYPHOON_LIST, timeout=12).decode("utf-8", errors="replace")
+        list_obj = unwrap_jsonp(list_raw)
+        if "typhoonList" not in list_obj or not isinstance(list_obj.get("typhoonList"), list):
+            print("[typhoons] NMC list response has no typhoonList; keeping existing layer")
+            return existing_layer, [], False
+        ty_list = list_obj["typhoonList"]
+        active_ids = [
+            str(item[0]).strip()
+            for item in ty_list
+            if isinstance(item, list) and len(item) > 7 and str(item[7]).lower() == "start" and str(item[0]).strip()
+        ][:4]
 
-    tracks = []
-    failed_tracks = 0
-    for tid in active_ids:
-        try:
-            view_raw = http_get_bytes(f"{NMC_TYPHOON_VIEW}{tid}", timeout=12).decode("utf-8", errors="replace")
-            parsed = parse_nmc_view(view_raw)
-            if parsed:
-                tracks.append(parsed)
-            else:
+        tracks = []
+        failed_tracks = 0
+        for tid in active_ids:
+            try:
+                view_raw = http_get_bytes(f"{NMC_TYPHOON_VIEW}{tid}", timeout=12).decode("utf-8", errors="replace")
+                parsed = parse_nmc_view(view_raw)
+                if parsed:
+                    tracks.append(parsed)
+                else:
+                    failed_tracks += 1
+            except Exception as exc:
                 failed_tracks += 1
-        except Exception as exc:
-            failed_tracks += 1
-            print(f"[typhoons] Failed fetching track {tid}: {exc}")
-    if active_ids and failed_tracks > 0:
-        print(f"[typhoons] Incomplete active track fetch ({failed_tracks} failed); keeping existing layer")
-        return existing_layer, [], False
+                print(f"[typhoons] Failed fetching track {tid}: {exc}")
+        if active_ids and failed_tracks > 0:
+            print(f"[typhoons] Incomplete active track fetch ({failed_tracks} failed); keeping existing layer")
+            return existing_layer, [], False
 
-    payload = json.dumps(tracks, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    digest = hashlib.sha256(payload).hexdigest()[:12]
+        payload = json.dumps(tracks, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        digest = hashlib.sha256(payload).hexdigest()[:12]
+        _TYPHOON_FETCH_CACHE = (time.monotonic(), tracks, payload, digest)
 
     # The R2 lifecycle rule deletes every object older than 3 days. Content-addressed paths kept
     # the same key for an unchanged (often empty) typhoon payload, so the packer skipped uploads
@@ -2388,7 +2470,10 @@ def upload_to_r2(out_dir: Path, files: list[Path], manifest_plan: dict[str, dict
         else:
             content_type = "application/octet-stream"
 
-        cache_control = "public, max-age=60" if is_manifest else "public, max-age=604800, immutable"
+        cache_control = "public, max-age=60" if is_manifest else (
+            "public, max-age=3600, must-revalidate" if rel_key.startswith(("gfs/", "ecmwf/"))
+            else "public, max-age=604800, immutable"
+        )
         client.upload_file(
             str(file_path),
             bucket,
@@ -2588,26 +2673,38 @@ def main() -> int:
     errors: list[str] = []
     layer_attempts = 0
     layer_successes = 0
-    manifest_plan: dict[str, dict[str, Any]] = {}
-    changed_keys_by_region: dict[str, set[str]] = {}
 
-    runners = [
-        ("gfs", "gfs", pack_gfs_layer),
-        ("fronts", "fronts", pack_fronts_layer),
-        ("ecmwf", "ecmwfTemp", pack_ecmwf_layer),
-        ("ecmwfmodel", "ecmwfModel", pack_ecmwf_model_layer),
-        ("hrrr", "hrrr", pack_hrrr_layer),
-        ("radar", "radar", pack_radar_layer),
-        ("radarus", "radarUs", pack_radar_mrms_layer),
-        ("radareu", "radarEu", pack_radar_dwd_layer),
-        ("typhoons", "typhoons", pack_typhoons_layer),
-    ]
+    runners_by_cli = {
+        "gfs": ("gfs", pack_gfs_layer),
+        "fronts": ("fronts", pack_fronts_layer),
+        "ecmwf": ("ecmwfTemp", pack_ecmwf_layer),
+        "ecmwfmodel": ("ecmwfModel", pack_ecmwf_model_layer),
+        "hrrr": ("hrrr", pack_hrrr_layer),
+        "radar": ("radar", pack_radar_layer),
+        "radarus": ("radarUs", pack_radar_mrms_layer),
+        "radareu": ("radarEu", pack_radar_dwd_layer),
+        "typhoons": ("typhoons", pack_typhoons_layer),
+    }
+    # Fast layers run and upload first; ECMWF (the most outage-prone upstream) runs last.
+    # Every (group, region) batch is uploaded immediately, so an ECMWF 503/timeout cannot
+    # discard or delay already-packed GFS/fronts/HRRR/typhoons.
+    layer_groups = (
+        ("fast", ("gfs", "fronts", "hrrr", "typhoons")),
+        ("radar", ("radar", "radarus", "radareu")),
+        ("ecmwf", ("ecmwf", "ecmwfmodel")),
+    )
 
+    valid_regions: list[str] = []
+    region_states: dict[str, dict[str, Any]] = {}
+    region_existed: dict[str, bool] = {}
+    region_pending_keys: dict[str, set[str]] = {}
+    region_published: set[str] = set()
     for region in requested_regions:
         if region not in REGIONS:
             print(f"[manifest] Unknown region {region!r}; skipping", file=sys.stderr)
             continue
-        loaded_region, region_existed = load_existing_region_manifest(out_dir, state_url, region, root_manifest)
+        valid_regions.append(region)
+        loaded_region, existed = load_existing_region_manifest(out_dir, state_url, region, root_manifest)
         if loaded_region is not None:
             region_manifest = loaded_region
         else:
@@ -2616,94 +2713,125 @@ def main() -> int:
                 # Legacy migration: first v2 shard seeds from the old top-level East Asia layers.
                 region_manifest["layers"] = copy.deepcopy(root_manifest["layers"])
         layers = region_manifest.setdefault("layers", {})
-        region_changed = False
-        changed_manifest_keys: set[str] = set()
+        pending: set[str] = set()
         # Retired Singapore NEA radar layer: keep all V1/V2 manifests free of it.
         if layers.pop("radarSg", None) is not None:
-            region_changed = True
+            pending.add("radarSg")
             any_changed = True
-            changed_manifest_keys.add("radarSg")
-        for cli_name, manifest_key, fn in runners:
-            if cli_name not in requested_layers:
-                continue
-            layer_attempts += 1
-            try:
-                updated_layer, files, changed = fn(
-                    now, layers.get(manifest_key), out_dir, args.force, region=region
-                )
-                layer_successes += 1
-                if updated_layer is not None:
-                    layers[manifest_key] = updated_layer
-                if changed:
-                    region_changed = True
-                    any_changed = True
-                    changed_files.extend(files)
-                    changed_manifest_keys.add(manifest_key)
-            except Exception as exc:
-                errors.append(f"{cli_name}:{region}: {exc}")
-                print(f"[{cli_name}:{region}] ERROR: {exc}", file=sys.stderr)
-        changed_keys_by_region[region] = changed_manifest_keys
+        region_states[region] = region_manifest
+        region_existed[region] = existed
+        region_pending_keys[region] = pending
 
-        shard_path = out_dir / region_manifest_rel(region)
-        shard_changed = region_changed or not region_existed
-        if shard_changed:
-            region_manifest["schemaVersion"] = 2
-            region_manifest["region"] = region
-            region_manifest["label"] = REGIONS[region]["label"]
-            region_manifest["bounds"] = region_bounds(region)
-            region_manifest["generatedAt"] = iso_utc(now)
-            shard_path.parent.mkdir(parents=True, exist_ok=True)
-            published_shard = apply_asset_base(region_manifest, asset_base)
-            shard_path.write_text(json.dumps(published_shard, ensure_ascii=False, indent=2), encoding="utf-8")
-            changed_files.append(shard_path)
-            manifest_plan[region_manifest_rel(region)] = {
-                "kind": "region",
-                "region": region,
-                "layer_keys": sorted(changed_manifest_keys) if region_existed else sorted(layers.keys()),
-            }
-        root_regions[region] = {
-            "id": region,
-            "label": REGIONS[region]["label"],
-            "bounds": region_bounds(region),
-            "manifest": region_manifest_rel(region),
-        }
-        if region == DEFAULT_REGION:
-            # Legacy clients read only the top-level East Asia layers.
-            root_manifest["layers"] = copy.deepcopy(region_manifest.get("layers", {}))
-        print(f"[manifest] Region {region}: {'updated' if shard_changed else 'unchanged'}")
-
-    root_manifest["schemaVersion"] = 2
-    root_manifest["defaultRegion"] = DEFAULT_REGION
-    root_manifest["regions"] = root_regions
-    # The root manifest only changes when the region index or legacy East-Asia mirror changes.
-    # A radar/model update inside a non-default shard must not invalidate every client's root ETag.
-    root_changed = (
+    root_published = False
+    root_written_any = False
+    root_initial = (
         not root_existed
         or previous_manifest.get("schemaVersion") != 2
         or previous_manifest.get("defaultRegion") != DEFAULT_REGION
-        or previous_manifest.get("regions") != root_regions
-        or previous_manifest.get("layers") != root_manifest.get("layers")
     )
-    if root_changed:
-        root_manifest["generatedAt"] = iso_utc(now)
-        manifest_path = out_dir / "manifest.json"
-        published_manifest = apply_asset_base(root_manifest, asset_base)
-        manifest_path.write_text(json.dumps(published_manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-        changed_files.append(manifest_path)
-        root_changed_keys = changed_keys_by_region.get(DEFAULT_REGION, set()) if DEFAULT_REGION in requested_regions else set()
-        manifest_plan["manifest.json"] = {"kind": "root", "layer_keys": sorted(root_changed_keys)}
+
+    for _group_name, group_clis in layer_groups:
+        for region in valid_regions:
+            region_manifest = region_states[region]
+            layers = region_manifest.setdefault("layers", {})
+            pending_files: list[Path] = []
+            pending_plan: dict[str, dict[str, Any]] = {}
+
+            for cli_name in group_clis:
+                if cli_name not in requested_layers:
+                    continue
+                manifest_key, fn = runners_by_cli[cli_name]
+                layer_attempts += 1
+                try:
+                    updated_layer, files, changed = fn(
+                        now, layers.get(manifest_key), out_dir, args.force, region=region
+                    )
+                    layer_successes += 1
+                    if updated_layer is not None:
+                        layers[manifest_key] = updated_layer
+                    if changed:
+                        region_pending_keys[region].add(manifest_key)
+                        any_changed = True
+                        changed_files.extend(files)
+                        pending_files.extend(files)
+                except Exception as exc:
+                    errors.append(f"{cli_name}:{region}: {exc}")
+                    print(f"[{cli_name}:{region}] ERROR: {exc}", file=sys.stderr)
+
+            region_changed = bool(region_pending_keys[region])
+            shard_changed = region_changed or (region not in region_published and not region_existed[region])
+            if shard_changed:
+                layer_keys = (
+                    sorted(layers.keys()) if region not in region_published
+                    else sorted(region_pending_keys[region])
+                )
+                region_manifest["schemaVersion"] = 2
+                region_manifest["region"] = region
+                region_manifest["label"] = REGIONS[region]["label"]
+                region_manifest["bounds"] = region_bounds(region)
+                region_manifest["generatedAt"] = iso_utc(now)
+                shard_path = out_dir / region_manifest_rel(region)
+                shard_path.parent.mkdir(parents=True, exist_ok=True)
+                published_shard = apply_asset_base(region_manifest, asset_base)
+                shard_path.write_text(json.dumps(published_shard, ensure_ascii=False, indent=2), encoding="utf-8")
+                changed_files.append(shard_path)
+                pending_files.append(shard_path)
+                pending_plan[region_manifest_rel(region)] = {
+                    "kind": "region",
+                    "region": region,
+                    "layer_keys": layer_keys,
+                }
+                region_published.add(region)
+
+            old_entry = root_regions.get(region)
+            new_entry = {
+                "id": region,
+                "label": REGIONS[region]["label"],
+                "bounds": region_bounds(region),
+                "manifest": region_manifest_rel(region),
+            }
+            root_regions[region] = new_entry
+            root_manifest["regions"] = root_regions
+            if region == DEFAULT_REGION:
+                # Legacy clients read only the top-level East Asia layers.
+                root_manifest["layers"] = copy.deepcopy(region_manifest.get("layers", {}))
+
+            root_entry_changed = old_entry != new_entry
+            root_legacy_changed = region == DEFAULT_REGION and region_changed
+            if (not root_published and root_initial) or root_entry_changed or root_legacy_changed:
+                root_manifest["schemaVersion"] = 2
+                root_manifest["defaultRegion"] = DEFAULT_REGION
+                root_manifest["regions"] = root_regions
+                root_manifest["generatedAt"] = iso_utc(now)
+                manifest_path = out_dir / "manifest.json"
+                published_manifest = apply_asset_base(root_manifest, asset_base)
+                manifest_path.write_text(json.dumps(published_manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+                changed_files.append(manifest_path)
+                pending_files.append(manifest_path)
+                root_plan_keys = sorted(region_pending_keys[region]) if region == DEFAULT_REGION else []
+                pending_plan["manifest.json"] = {"kind": "root", "layer_keys": root_plan_keys}
+                root_published = True
+                root_written_any = True
+
+            region_pending_keys[region] = set()
+            if shard_changed or root_entry_changed or root_legacy_changed:
+                print(f"[manifest] Region {region}: updated")
+            if args.upload and pending_files:
+                # Several regions can share one asset (e.g. typhoon JSON); upload each path once.
+                unique_files = list({str(p): p for p in pending_files}.values())
+                upload_to_r2(out_dir, unique_files, pending_plan)
 
     marker = out_dir.parent / ".feed_changed"
     marker.unlink(missing_ok=True)
 
-    if any_changed or root_changed or changed_files:
+    if any_changed or root_written_any or changed_files:
         if args.prune:
             retention_path = prune_unreferenced_files(out_dir, root_manifest, previous_manifest=previous_manifest)
             changed_files.append(retention_path)
+            if args.upload:
+                upload_to_r2(out_dir, [retention_path])
         marker.write_text("1", encoding="utf-8")
         print(f"[manifest] Staged {len(changed_files)} file(s)")
-        if args.upload:
-            upload_to_r2(out_dir, changed_files, manifest_plan)
     else:
         print("[manifest] No upstream layer changed; zero files written or uploaded.")
 

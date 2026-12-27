@@ -6,13 +6,14 @@ const TOKEN = "test-token-123";
 
 function objectFor(key, value) {
   const bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
+  const isJson = key.endsWith(".json");
   return {
     key,
     size: bytes.length,
     httpEtag: '"obj-etag"',
     httpMetadata: {
-      contentType: key.endsWith(".json") ? "application/json" : "image/png",
-      cacheControl: key.endsWith(".json") ? "public, max-age=60" : "public, max-age=604800, immutable",
+      contentType: isJson ? "application/json" : key.endsWith(".gz") ? "application/gzip" : "image/png",
+      cacheControl: isJson ? "public, max-age=60" : "public, max-age=604800, immutable",
     },
     body: new ReadableStream({
       start(controller) {
@@ -27,10 +28,18 @@ function objectFor(key, value) {
 }
 
 function makeEnv(records = {}) {
+  const calls = { get: 0, head: 0 };
   return {
+    calls,
     FEED_API_TOKEN: TOKEN,
     FEED_BUCKET: {
       async get(key) {
+        calls.get++;
+        const value = records[key];
+        return value === undefined ? null : objectFor(key, value);
+      },
+      async head(key) {
+        calls.head++;
         const value = records[key];
         return value === undefined ? null : objectFor(key, value);
       },
@@ -54,6 +63,8 @@ const records = {
   "radar/north-america-us/1.png": "mrms",
   "radar/southeast-asia-sg/1.png": "sg",
   "gfs/east-asia/f000.png": "gfs-png",
+  "ecmwf/east-asia/20261219_00Z/step_000.bin.gz": "ecmwf-gz",
+  "retention.json": "{\"gfs/east-asia/f000.png\":9999999999}",
 };
 
 test("health and app config are public and advertise auth", async () => {
@@ -141,8 +152,18 @@ test("asset access is authenticated and enforces version blocking", async () => 
   const gfs = await worker.fetch(new Request("https://api.example/v1/gfs/east-asia/f000.png", { headers: auth }), env);
   assert.equal(gfs.status, 200);
   assert.equal(gfs.headers.get("Content-Type"), "image/png");
-  assert.equal(gfs.headers.get("Cache-Control"), "private, max-age=604800, immutable");
+  assert.equal(gfs.headers.get("Cache-Control"), "private, max-age=3600, must-revalidate");
+  assert.equal(gfs.headers.get("X-Content-Type-Options"), "nosniff");
   assert.match(gfs.headers.get("Vary") || "", /Authorization/);
+
+  const ecmwf = await worker.fetch(new Request("https://api.example/v1/ecmwf/east-asia/20261219_00Z/step_000.bin.gz", { headers: auth }), env);
+  assert.equal(ecmwf.status, 200);
+  assert.equal(ecmwf.headers.get("Content-Type"), "application/gzip");
+  assert.equal(ecmwf.headers.get("Cache-Control"), "private, max-age=3600, must-revalidate");
+
+  const radar = await worker.fetch(new Request("https://api.example/v1/radar/east-asia/1.png", { headers: auth }), env);
+  assert.equal(radar.status, 200);
+  assert.equal(radar.headers.get("Cache-Control"), "private, max-age=604800, immutable");
 
   assert.equal(
     (await worker.fetch(new Request("https://api.example/v1/radar/east-asia/1.png"), env)).status,
@@ -168,4 +189,64 @@ test("asset access is authenticated and enforces version blocking", async () => 
     (await worker.fetch(new Request("https://api.example/v1/does-not-exist.png", { headers: auth }), env)).status,
     404
   );
+});
+
+test("HEAD non-manifest assets use bucket.head without fetching a body", async () => {
+  const env = makeEnv(records);
+  const auth = { Authorization: `Bearer ${TOKEN}` };
+  const head = await worker.fetch(new Request("https://api.example/v1/gfs/east-asia/f000.png", {
+    method: "HEAD",
+    headers: auth,
+  }), env);
+  assert.equal(head.status, 200);
+  assert.equal(env.calls.head, 1);
+  assert.equal(env.calls.get, 0);
+  assert.equal(head.headers.get("Content-Type"), "image/png");
+  assert.equal(head.headers.get("Cache-Control"), "private, max-age=3600, must-revalidate");
+  assert.equal(head.headers.get("Content-Length"), "7");
+  assert.equal(head.headers.get("X-Content-Type-Options"), "nosniff");
+
+  const missing = await worker.fetch(new Request("https://api.example/v1/gfs/east-asia/missing.png", {
+    method: "HEAD",
+    headers: auth,
+  }), env);
+  assert.equal(missing.status, 404);
+  assert.equal(env.calls.head, 2);
+  assert.equal(env.calls.get, 0);
+});
+
+test("method, version, path and retention restrictions fail closed", async () => {
+  const env = makeEnv(records);
+  const auth = { Authorization: `Bearer ${TOKEN}` };
+
+  const post = await worker.fetch(new Request("https://api.example/v1/manifest.json", {
+    method: "POST",
+    headers: auth,
+  }), env);
+  assert.equal(post.status, 405);
+  assert.equal(post.headers.get("X-Content-Type-Options"), "nosniff");
+  assert.equal((await post.json()).error, "method_not_allowed");
+
+  const v3 = await worker.fetch(new Request("https://api.example/v3/manifest.json", { headers: auth }), env);
+  assert.equal(v3.status, 404);
+
+  const dotdot = await worker.fetch(new Request("https://api.example/v1/gfs/a..b.png", { headers: auth }), env);
+  assert.equal(dotdot.status, 404);
+
+  const encodedSlash = await worker.fetch(new Request("https://api.example/v1/gfs%2Feast-asia%2Ff000.png", { headers: auth }), env);
+  assert.equal(encodedSlash.status, 400);
+  assert.equal((await encodedSlash.json()).error, "bad_path");
+
+  const encodedBackslash = await worker.fetch(new Request("https://api.example/v1/gfs%5Ceast.png", { headers: auth }), env);
+  assert.equal(encodedBackslash.status, 400);
+
+  const badEscape = await worker.fetch(new Request("https://api.example/v1/%ZZ", { headers: auth }), env);
+  assert.equal(badEscape.status, 400);
+
+  const retentionGet = await worker.fetch(new Request("https://api.example/v1/retention.json", { headers: auth }), env);
+  assert.equal(retentionGet.status, 404);
+  const retentionV2 = await worker.fetch(new Request("https://api.example/v2/retention.json", { headers: auth }), env);
+  assert.equal(retentionV2.status, 404);
+  assert.equal(env.calls.get, 0);
+  assert.equal(env.calls.head, 0);
 });

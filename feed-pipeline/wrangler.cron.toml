@@ -2,7 +2,7 @@
 name = "synoptic-feed-cron"
 main = "worker-cron.js"
 compatibility_date = "2026-12-20"
-workers_dev = true
+workers_dev = false
 preview_urls = false
 
 [triggers]

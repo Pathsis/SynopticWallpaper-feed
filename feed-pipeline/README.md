@@ -27,7 +27,7 @@
 工作流首次运行完成后，在 Android 应用 **设置 → 数据 → 自定义气象源地址** 中填入 `feed-data` 分支对应的 jsDelivr CDN 或 GitHub Raw 根地址即可立即联调。
 
 ### 模式 B：Cloudflare R2 商业化模式（配置 Secrets 后自动切换）
-在仓库 **Settings → Secrets and variables → Actions** 中添加以下 5 个 Secrets 后，工作流会自动停止推送 `feed-data` 分支，改为直接上传到 R2（版本文件带 `immutable` 缓存头，`manifest.json` 缓存 60 秒）：
+在仓库 **Settings → Secrets and variables → Actions** 中添加以下 5 个 Secrets 后，工作流会自动停止推送 `feed-data` 分支，改为直接上传到 R2（`radar/`、`typhoons/` 等版本化资产带 `immutable` 缓存头；`gfs/` 与 `ecmwf/` 保持 App/ReplayHistory 兼容路径并使用 1 小时可重新验证缓存；`manifest.json` 缓存 60 秒；API Worker 会加上 `private`、`Vary` 与 `nosniff`）：
 
 - `FEED_PUBLIC_BASE_URL`：你的 CDN 公网根地址
 - `R2_ENDPOINT`：Cloudflare R2 S3 API 地址
@@ -39,7 +39,7 @@
 
 | 图层 | 上游源 | 更新节奏 | 探测与打包逻辑 |
 | :--- | :--- | :--- | :--- |
-| `gfs` | NOAA GFS 0.25° + GEFS PM2.5（AWS S3） | 每日 4 次（`00Z/06Z/12Z/18Z` 后 3.5–5h） | 按区域裁剪（东亚 / 北美）并写入 `gfs/<region>/<cycle>/`；先 `HEAD` 探测 `.idx`，有新起报时打包 `f000..f012` 3-Panel RGB PNG；`gfs_latest.json` 保留为东亚旧客户端兼容 |
+| `gfs` | NOAA GFS 0.25° + GEFS PM2.5（AWS S3） | 每日 4 次（`00Z/06Z/12Z/18Z` 后 3.5–5h） | 按 7 个区域分片裁剪并写入 `gfs/<region>/<cycle>/`（记录 `pm25Available`，PM2.5 缺失可在同一周期补齐）；先 `HEAD` 探测 `.idx`，有新起报时打包 `f000..f012` 3-Panel RGB PNG；`gfs_latest.json` 保留为东亚旧客户端兼容 |
 | `ecmwfTemp` | ECMWF Open Data 0.1° `2t` | 每日 4 次（滞后 6–8h） | 按区域裁剪并写入 `ecmwf/<region>/<run>/`，仅 Range 拉取 `2t` 打包为 `ECM1`（文件头写入该区域 bounds） |
 | `radar` | RainViewer 多普勒雷达（按区域多槽位：东亚 z4 4×3 瓦片 2048×1536；东南亚 z5 高清槽位：西槽 4×4 瓦片 2048×2048、东槽 1×4 瓦片 512×2048；北美/欧洲/大洋洲 z5） | 约每 10 分钟 | 对比 `past[-1].time`，拼接新增帧；`layers.radar.regions[]` 含 `id/source/bounds/frames/nextExpectedAt` |
 | `radarUs` | NOAA MRMS CONUS 组合反射率 | 约 4–6 分钟 | `radar/north-america-us/<ts>.png`，北在上 RGBA PNG |
@@ -59,12 +59,12 @@
 
 ## 区域分片
 
-根 `manifest.json` 仅索引 `regions/<region>/manifest.json`；各区域分片只包含本区域图层元数据与资产。当前支持 `east-asia`、`north-america`、`europe`、`oceania`、`southeast-asia`、`mediterranean`、`central-asia` 七个分片，可通过 `--regions east-asia,north-america,europe,oceania,southeast-asia,mediterranean,central-asia` 选择打包区域。南亚是客户端取景子区，复用 `east-asia` 分片；东南亚有独立 `southeast-asia` 分片（`88–146°E, 30°S–26°N`）；地中海分片数据范围 `20°W–50°E, 5–60°N`（取景范围 `12°W–42°E, 22–46°N`），覆盖赤道以南的印度尼西亚等岛屿。
+根 `manifest.json` 仅索引 `regions/<region>/manifest.json`；各区域分片只包含本区域图层元数据与资产。当前支持 `east-asia`、`north-america`、`europe`、`oceania`、`southeast-asia`、`mediterranean`、`central-asia` 七个分片，可通过 `--regions east-asia,north-america,europe,oceania,southeast-asia,mediterranean,central-asia` 选择打包区域。南亚是客户端取景子区，复用 `east-asia` 分片。各分片数据范围：`east-asia` 45–160°E / 0–70°N；`north-america` 155°E–45°W / 5–80°N（展开为 -205..-45）；`europe` -45..65 / 28–80°N；`oceania` 92–190°E / -55–0°N；`southeast-asia` 78–150°E / -30–38°N（覆盖赤道以南的印度尼西亚等岛屿）；`mediterranean` -38..54 / 5–66°N（取景范围 12°W–42°E / 22–46°N）；`central-asia` 20–110°E / 12–74°N。
 
 ### Scheduler and retention (Cloudflare)
 
-- **Worker cron dispatcher:** `synoptic-feed-cron` (code: `feed-pipeline/worker-cron.js`, deployed URL
-  `https://synoptic-feed-cron.<workers-subdomain>.workers.dev`). Cron trigger `*/5 * * * *` UTC:
+- **Worker cron dispatcher:** `synoptic-feed-cron` (code: `feed-pipeline/worker-cron.js`; cron-trigger
+  only, `workers_dev = false` so it has no public URL). Cron trigger `*/5 * * * *` UTC:
   - every 5 min: `feed-radar.yml`
   - every 15 min (`minute % 15 == 0`): `feed-models.yml`; at `:00` one combined run includes
     `gfs,ecmwf,ecmwfmodel,hrrr,typhoons`, at `:15/:30/:45` only fast `hrrr,typhoons`
@@ -74,10 +74,14 @@
   of the same workflow serialize. The radar pack step has a 7-minute hard timeout (job 10 min) and
   `pack_feed.py` stops RainViewer tile stitching after a 240 s budget, keeping existing frames so
   a slow/rate-limited tile CDN cannot turn the run red; logs run unbuffered. The models pack step
-  has a 6-minute hard timeout; ECMWF probes are cached per process and retries bounded (max 2 attempts, 20 s
-  timeout) so an upstream 503 storm cannot block radar for many minutes. The Worker secret binding
-  `GITHUB_TOKEN` should be a fine-grained token limited to `Pathsis/SynopticWallpaper-feed` with
-  Actions read/write (never commit the value).
+  has a 10-minute hard timeout (job 15 min); fast layers (`gfs,fronts,hrrr,typhoons`) run first and
+  upload immediately per region/group, followed by radar, then ECMWF (cached probes, bounded
+  retries max 2 attempts / 20 s per request) so an upstream 503 storm cannot discard already-packed
+  layers or block radar for many minutes. `gfs/`/`ecmwf/` currently use stable replay-compatible
+  paths with 1-hour revalidated caching (not 7-day immutable). Workers set `workers_dev = false`;
+  the cron Worker retries only network/429/5xx errors with a 15 s timeout and throws on failure.
+  The Worker secret binding `GITHUB_TOKEN` should be a fine-grained token limited to
+  `Pathsis/SynopticWallpaper-feed` with Actions read/write (never commit the value).
 - **R2 lifecycle rule:** `expire-feed-assets-3d` deletes all bucket objects older than **3 days**
   (and keeps `Default Multipart Abort Rule`). Current manifests/assets are refreshed much faster
   than 3 days, and the typhoon asset rotates to a new UTC-dated path daily, so this bounds storage
@@ -85,3 +89,13 @@
 - **Failure reporting:** `pack_feed.py` records layer exceptions; only when all attempted layers
   fail does `main()` exit non-zero and turn the workflow red. Partial failures still upload the
   successful layers, emit a GitHub `::warning` annotation and exit 0.
+- **Worker hardening:** `api-worker.js` hashes both tokens with SHA-256 before a fixed-length
+  compare, blocks `retention.json`, rejects encoded `/`/`\` and bad escapes, serves non-manifest
+  `HEAD` with `bucket.head`, adds `nosniff`, and rejects `/v3/`, `405` and `..`. `legal-worker.js`
+  adds CSP and `X-Frame-Options: DENY`; all Wrangler configs disable `workers_dev`.
+- **Feed hardening:** `gfs` records `pm25Available` and repacks the same cycle once GEFS PM2.5
+  returns; `ecmwfTemp`/`ecmwfModel` share the `2t` download cache; radar skip checks every recent
+  frame; `fetch_ecmwf_with_fallback` keeps the largest `Retry-After`; `clip_west` splits contiguous
+  segments; RainViewer thread sessions close; MRMS listing follows `IsTruncated` (bounded pages);
+  typhoon fetch is cached per process. Feed docs list current shard bounds and 10-minute models
+  pack timeout.

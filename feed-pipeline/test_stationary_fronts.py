@@ -44,6 +44,16 @@ class FindTest(unittest.TestCase):
         self.assertGreaterEqual(sf.clip_west(line)[:, 0].min(), 105.0)
         self.assertIsNone(sf.clip_west(line[:9]))
 
+    def test_clip_west_keeps_only_a_contiguous_segment(self):
+        first = [(106.0 + i * 0.5, 27.0) for i in range(20)]
+        second = [(106.0 + i * 0.5, 28.0) for i in range(20)]
+        line = np.array(first + [(104.0, 27.0)] + second)
+        clipped = sf.clip_west(line)
+        self.assertIsNotNone(clipped)
+        self.assertEqual(20, len(clipped))
+        self.assertTrue(np.all(np.diff(clipped[:, 1]) == 0))
+        self.assertTrue(np.all(np.diff(clipped[:, 0]) > 0))
+
 
 class LayerTest(unittest.TestCase):
     JUNE = datetime(2026, 6, 20, 4, 30, tzinfo=timezone.utc)

@@ -23,6 +23,7 @@ function jsonResponse(body, status = 200, version = "v1", extraHeaders = {}) {
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
       "X-API-Version": version,
       ...extraHeaders,
     },
@@ -43,14 +44,18 @@ async function sha1Hex(text) {
   return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function constantTimeEqual(a, b) {
+async function constantTimeEqual(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
-  const left = new TextEncoder().encode(a);
-  const right = new TextEncoder().encode(b);
-  let diff = left.length ^ right.length;
-  const length = Math.max(left.length, right.length);
-  for (let i = 0; i < length; i++) {
-    diff |= (left[i] || 0) ^ (right[i] || 0);
+  const encoder = new TextEncoder();
+  const [leftDigest, rightDigest] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(a)),
+    crypto.subtle.digest("SHA-256", encoder.encode(b)),
+  ]);
+  const left = new Uint8Array(leftDigest);
+  const right = new Uint8Array(rightDigest);
+  let diff = 0;
+  for (let i = 0; i < left.length; i++) {
+    diff |= left[i] ^ right[i];
   }
   return diff === 0;
 }
@@ -63,7 +68,7 @@ function requestToken(request) {
   return (request.headers.get("X-API-Key") || "").trim();
 }
 
-function isAuthorized(request, env) {
+async function isAuthorized(request, env) {
   const expected = String(env.FEED_API_TOKEN || "").trim();
   if (!expected) return false;
   const supplied = requestToken(request);
@@ -87,12 +92,14 @@ function isRegionManifestKey(key) {
 
 function filterManifestForVersion(manifest, version) {
   if (!manifest || typeof manifest !== "object") return manifest;
-  const copy = JSON.parse(JSON.stringify(manifest));
-  if (copy.layers && typeof copy.layers === "object") {
-    delete copy.layers.radarSg;
+  const copy = { ...manifest };
+  if (manifest.layers && typeof manifest.layers === "object") {
+    const layers = { ...manifest.layers };
+    delete layers.radarSg;
     if (version === "v2") {
-      delete copy.layers.radar;
+      delete layers.radar;
     }
+    copy.layers = layers;
   }
   return copy;
 }
@@ -108,7 +115,13 @@ function contentTypeForKey(key, metadata) {
 function cacheControlForKey(key, _metadata) {
   // Responses past the auth gate are only for the authenticated client; shared caches must not
   // store and replay them to requests without a token.
-  return key.endsWith(".json") ? "private, max-age=60" : "private, max-age=604800, immutable";
+  if (key.endsWith(".json")) return "private, max-age=60";
+  // GFS/ECMWF asset paths stay compatible with the app (including ReplayHistory's path layout),
+  // and may be rewritten when a region's bounds change, so they are not 7-day immutable.
+  if (key.startsWith("gfs/") || key.startsWith("ecmwf/")) {
+    return "private, max-age=3600, must-revalidate";
+  }
+  return "private, max-age=604800, immutable";
 }
 
 function baseObjectHeaders(obj, key, request, version) {
@@ -168,7 +181,7 @@ export default {
     if (!String(env.FEED_API_TOKEN || "").trim()) {
       return jsonResponse({ error: "auth_not_configured" }, 503, version);
     }
-    if (!isAuthorized(request, env)) {
+    if (!(await isAuthorized(request, env))) {
       return jsonResponse(
         { error: "unauthorized" },
         401,
@@ -177,6 +190,9 @@ export default {
       );
     }
 
+    if (/%2f|%5c/i.test(path)) {
+      return jsonResponse({ error: "bad_path" }, 400, version);
+    }
     let key;
     try {
       key = decodeURIComponent(path.slice(`/${version}/`.length));
@@ -185,6 +201,9 @@ export default {
     }
     if (!key || key.includes("..") || key.startsWith("/") || key.includes("\\")) {
       return jsonResponse({ error: "not_found" }, 404, version);
+    }
+    if (key === "retention.json") {
+      return jsonResponse({ error: "not_found", key }, 404, version);
     }
 
     // Retired NEA Singapore radar is blocked in both versions; V2 also blocks RainViewer assets.
@@ -199,7 +218,13 @@ export default {
 
     let obj;
     try {
-      obj = await bucket.get(key);
+      // Non-manifest HEAD probes use bucket.head() (no body fetched). Manifests still need the
+      // body to strip per-version layers and compute the ETag.
+      if (request.method === "HEAD" && !isRegionManifestKey(key)) {
+        obj = await bucket.head(key);
+      } else {
+        obj = await bucket.get(key);
+      }
     } catch {
       return jsonResponse({ error: "storage_unavailable", key }, 502, version);
     }

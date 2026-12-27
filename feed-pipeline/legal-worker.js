@@ -15,12 +15,20 @@ function normalizePath(pathname) {
   return trimmed || "/";
 }
 
+const SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Content-Security-Policy":
+    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  "Referrer-Policy": "no-referrer",
+};
+
 export default {
   async fetch(request) {
     if (request.method !== "GET" && request.method !== "HEAD") {
       return new Response("Method Not Allowed", {
         status: 405,
-        headers: { "Content-Type": "text/plain; charset=utf-8", Allow: "GET, HEAD" },
+        headers: { "Content-Type": "text/plain; charset=utf-8", Allow: "GET, HEAD", ...SECURITY_HEADERS },
       });
     }
     const url = new URL(request.url);
@@ -29,7 +37,7 @@ export default {
     if (!page) {
       return new Response("Not Found", {
         status: 404,
-        headers: { "Content-Type": "text/plain; charset=utf-8" },
+        headers: { "Content-Type": "text/plain; charset=utf-8", ...SECURITY_HEADERS },
       });
     }
     return new Response(request.method === "HEAD" ? null : page, {
@@ -37,8 +45,7 @@ export default {
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "public, max-age=300",
-        "X-Content-Type-Options": "nosniff",
-        "Referrer-Policy": "no-referrer",
+        ...SECURITY_HEADERS,
       },
     });
   },

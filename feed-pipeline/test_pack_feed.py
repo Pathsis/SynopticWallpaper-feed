@@ -140,6 +140,9 @@ class RadarSlotGeometryTest(unittest.TestCase):
 
 
 class TyphoonLayerRetentionTest(unittest.TestCase):
+    def setUp(self):
+        pf._TYPHOON_FETCH_CACHE = None
+
     def _list_payload(self):
         return json.dumps({"typhoonList": []}).encode("utf-8")
 
@@ -307,6 +310,257 @@ class AntimeridianCropTest(unittest.TestCase):
             self.assertEqual((56, 99), oc.shape)
             self.assertAlmostEqual(0 * 1000.0 + 92.0, float(oc[0, 0]), places=3)
             self.assertAlmostEqual(-55 * 1000.0 + 190.0, float(oc[-1, -1]), places=3)
+
+
+class GfsLayerTest(unittest.TestCase):
+    def _fields(self):
+        shape = (2, 3)
+        keys = [
+            "PRMSL:mean sea level", "REFC:entire atmosphere", "TMP:2 m above ground",
+            "UGRD:10 m above ground", "VGRD:10 m above ground", "PRATE:surface",
+        ]
+        vals = {k: np.full(shape, 1.0, dtype=np.float32) for k in keys}
+        vals["TMP:2 m above ground"] = np.full(shape, 278.15, dtype=np.float32)
+        vals["PRMSL:mean sea level"] = np.full(shape, 101325.0, dtype=np.float32)
+        return {k: (vals[k], 90.0, 0.0, 1.0, 1.0, 3, 2) for k in keys}
+
+    def test_pm25_availability_recorded_and_same_cycle_repairs(self):
+        now = datetime(2026, 12, 19, 6, tzinfo=timezone.utc)
+        cycle = datetime(2026, 12, 19, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(pf, "probe_latest_gfs_cycle", return_value=(cycle, "20261219", "00")), \
+                 mock.patch.object(pf, "fetch_gfs_fields_for_fhr", return_value=self._fields()), \
+                 mock.patch.object(pf, "crop_domain", side_effect=lambda vals, *args: vals), \
+                 mock.patch.object(pf, "encode_gfs_3panel_png", return_value=b"PNGDATA"), \
+                 mock.patch.object(pf, "fetch_gefs_pm25_slice", return_value=None):
+                layer, files, changed = pf.pack_gfs_layer(now, None, Path(tmp), False, region="east-asia")
+            self.assertTrue(changed)
+            self.assertFalse(layer["pm25Available"])
+            self.assertEqual(pf.region_bounds("east-asia"), layer["bounds"])
+            self.assertEqual(5, len([f for f in files if f.suffix == ".png"]))
+            self.assertTrue(all(f.is_file() for f in files))
+            self.assertEqual("gfs/east-asia/20261219_00Z/f000.png", layer["frames"][0]["file"])
+
+            # Same cycle, PM2.5 still unavailable: keep existing without redownloading GFS.
+            with tempfile.TemporaryDirectory() as tmp2:
+                with mock.patch.object(pf, "probe_latest_gfs_cycle", return_value=(cycle, "20261219", "00")), \
+                     mock.patch.object(pf, "fetch_gefs_pm25_slice", return_value=None) as pm, \
+                     mock.patch.object(pf, "fetch_gfs_fields_for_fhr", side_effect=AssertionError("should skip")):
+                    same, files2, changed2 = pf.pack_gfs_layer(now, layer, Path(tmp2), False, region="east-asia")
+                self.assertFalse(changed2)
+                self.assertIs(same, layer)
+                self.assertEqual([], files2)
+                pm.assert_called_once()
+
+            # Same cycle, PM2.5 is back: repack and mark pm25Available true.
+            pm25 = np.full((2, 3), 12.0, dtype=np.float32)
+            with tempfile.TemporaryDirectory() as tmp3:
+                with mock.patch.object(pf, "probe_latest_gfs_cycle", return_value=(cycle, "20261219", "00")), \
+                     mock.patch.object(pf, "fetch_gfs_fields_for_fhr", return_value=self._fields()) as fields_mock, \
+                     mock.patch.object(pf, "crop_domain", side_effect=lambda vals, *args: vals), \
+                     mock.patch.object(pf, "encode_gfs_3panel_png", return_value=b"PNGDATA"), \
+                     mock.patch.object(pf, "fetch_gefs_pm25_slice", return_value=pm25):
+                    repaired, files3, changed3 = pf.pack_gfs_layer(now, layer, Path(tmp3), False, region="east-asia")
+                self.assertTrue(changed3)
+                self.assertTrue(repaired["pm25Available"])
+                self.assertEqual(5, fields_mock.call_count)
+                self.assertTrue(any(f.name == "f000.png" for f in files3))
+
+    def test_bounds_mismatch_forces_repack_even_with_pm25(self):
+        now = datetime(2026, 12, 19, 6, tzinfo=timezone.utc)
+        cycle = datetime(2026, 12, 19, 0, tzinfo=timezone.utc)
+        existing = {
+            "version": "20261219_00Z",
+            "bounds": {"lonMin": 45.0, "lonMax": 150.0, "latMin": 0.0, "latMax": 70.0},
+            "pm25Available": True,
+            "frames": [{"fhr": h} for h in pf.GFS_FHRS],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(pf, "probe_latest_gfs_cycle", return_value=(cycle, "20261219", "00")), \
+                 mock.patch.object(pf, "fetch_gfs_fields_for_fhr", return_value=self._fields()) as fields_mock, \
+                 mock.patch.object(pf, "crop_domain", side_effect=lambda vals, *args: vals), \
+                 mock.patch.object(pf, "encode_gfs_3panel_png", return_value=b"PNGDATA"), \
+                 mock.patch.object(pf, "fetch_gefs_pm25_slice", return_value=np.zeros((2, 3), dtype=np.float32)):
+                layer, _files, changed = pf.pack_gfs_layer(now, existing, Path(tmp), False, region="east-asia")
+        self.assertTrue(changed)
+        self.assertEqual(5, fields_mock.call_count)
+        self.assertEqual(pf.region_bounds("east-asia"), layer["bounds"])
+        self.assertTrue(layer["pm25Available"])
+
+
+class RadarSkipMismatchTest(unittest.TestCase):
+    def test_mrms_missing_times_are_packed_even_when_latest_matches(self):
+        now = datetime(2026, 12, 20, 0, 5, tzinfo=timezone.utc)
+        recent = [(1000, "k1"), (2000, "k2"), (3000, "k3"), (4000, "k4")]
+        existing = {
+            "version": "4000",
+            "regions": [{"id": "north-america-us", "frames": [
+                {"time": 4000, "file": "radar/north-america-us/4000.png", "bytes": 10}
+            ]}],
+        }
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(pf, "mrms_list_recent", return_value=recent), \
+             mock.patch.object(pf, "http_get_bytes", return_value=b"raw") as http, \
+             mock.patch.object(pf, "pack_mrms_frame_png", return_value=b"PNGDATA"):
+            layer, files, changed = pf.pack_radar_mrms_layer(now, existing, Path(tmp), False, region="north-america")
+        self.assertTrue(changed)
+        self.assertEqual(3, len(files))
+        self.assertEqual(3, http.call_count)
+        self.assertEqual([1000, 2000, 3000, 4000], [f["time"] for f in layer["regions"][0]["frames"]])
+
+    def test_dwd_missing_times_are_packed_even_when_latest_matches(self):
+        now = datetime(2026, 12, 20, 0, 5, tzinfo=timezone.utc)
+        recent = [(1000, "a.tar"), (2000, "b.tar"), (3000, "c.tar"), (4000, "d.tar")]
+        existing = {
+            "version": "4000",
+            "regions": [{"id": "europe-dwd", "frames": [
+                {"time": 4000, "file": "radar/europe-dwd/4000.png", "bytes": 10}
+            ]}],
+        }
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(pf, "dwd_list_recent_tars", return_value=recent), \
+             mock.patch.object(pf, "http_get_bytes", return_value=b"tar") as http, \
+             mock.patch.object(pf, "pack_dwd_rv_frame_png", return_value=b"PNGDATA"):
+            layer, files, changed = pf.pack_radar_dwd_layer(now, existing, Path(tmp), False, region="europe")
+        self.assertTrue(changed)
+        self.assertEqual(3, len(files))
+        self.assertEqual(3, http.call_count)
+        self.assertEqual([1000, 2000, 3000, 4000], [f["time"] for f in layer["regions"][0]["frames"]])
+
+
+class RainViewerSkipMismatchTest(unittest.TestCase):
+    def test_rainviewer_all_window_frames_required_before_skip(self):
+        now = datetime(2026, 12, 20, 0, 5, tzinfo=timezone.utc)
+        meta = {"host": "https://tilecache.rainviewer.com", "radar": {"past": [
+            {"time": 1000 + i * 100, "path": f"/v2/radar/p{i}"} for i in range(4)
+        ]}}
+        existing = {"version": "1300", "regions": [{"id": "east-asia", "frames": [
+            {"time": 1300, "file": "radar/east-asia/1300.png"}
+        ]}]}
+        previous = pf._RADAR_STITCH_DEADLINE
+        pf._RADAR_STITCH_DEADLINE = None
+        try:
+            with tempfile.TemporaryDirectory() as tmp, \
+                 mock.patch.object(pf, "http_get_bytes", return_value=json.dumps(meta).encode()), \
+                 mock.patch.object(pf, "remote_immutable_asset_bytes", return_value=None), \
+                 mock.patch.object(pf, "stitch_rainviewer_frame", return_value=b"PNGDATA") as stitch:
+                layer, files, changed = pf.pack_radar_layer(now, existing, Path(tmp), False, region="east-asia")
+            self.assertTrue(changed)
+            self.assertEqual([1000, 1100, 1200, 1300], [f["time"] for f in layer["frames"]])
+            self.assertEqual(3, stitch.call_count)
+            self.assertEqual("1300", layer["version"])
+
+            with tempfile.TemporaryDirectory() as tmp2, \
+                 mock.patch.object(pf, "http_get_bytes", return_value=json.dumps(meta).encode()), \
+                 mock.patch.object(pf, "stitch_rainviewer_frame", side_effect=AssertionError("skip")) as stitch2:
+                same, files2, changed2 = pf.pack_radar_layer(now, layer, Path(tmp2), False, region="east-asia")
+            self.assertFalse(changed2)
+            self.assertIs(same, layer)
+            self.assertEqual([], files2)
+            self.assertEqual(0, stitch2.call_count)
+        finally:
+            pf._RADAR_STITCH_DEADLINE = previous
+
+
+class _FakeStreamResponse:
+    def __init__(self, status=200, body=b"", headers=None):
+        self.status_code = status
+        self._body = body
+        self.headers = headers or {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def iter_content(self, chunk_size=1):
+        if self._body:
+            yield self._body
+
+
+class EcmwfFetchTest(unittest.TestCase):
+    def setUp(self):
+        pf._ECMWF_PARAM_FIELD_CACHE.clear()
+        pf._ECMWF_INDEX_TEXT_CACHE.clear()
+
+    def test_retry_after_is_preserved_after_later_mirror_404(self):
+        responses = [
+            _FakeStreamResponse(503, headers={"Retry-After": "7"}),
+            _FakeStreamResponse(404),
+            _FakeStreamResponse(200, b"payload"),
+        ]
+        with mock.patch.object(pf.SESSION, "get", side_effect=responses), \
+             mock.patch.object(pf.time, "sleep") as sleep:
+            out = pf.fetch_ecmwf_with_fallback("20261219/00z/bundle", max_attempts=2, request_timeout=5)
+        self.assertEqual(b"payload", out)
+        sleep.assert_called_once_with(7.0)
+
+    def test_larger_retry_after_wins_across_mirrors(self):
+        responses = [
+            _FakeStreamResponse(503, headers={"Retry-After": "3"}),
+            _FakeStreamResponse(503, headers={"Retry-After": "9"}),
+            _FakeStreamResponse(200, b"ok"),
+        ]
+        with mock.patch.object(pf.SESSION, "get", side_effect=responses), \
+             mock.patch.object(pf.time, "sleep") as sleep:
+            out = pf.fetch_ecmwf_with_fallback("20261219/00z/bundle", max_attempts=2, request_timeout=5)
+        self.assertEqual(b"ok", out)
+        sleep.assert_called_once_with(9.0)
+
+    def test_ecmwf_temp_and_model_share_the_2t_param_cache(self):
+        run = datetime(2026, 12, 19, 0, tzinfo=timezone.utc)
+        idx = '{"param":"2t","levtype":"sfc","type":"fc","_offset":0,"_length":10}\n'
+        decoded = (np.zeros((2, 2), dtype=np.float32), 90.0, 0.0, 1.0, 1.0, 2, 2)
+        with mock.patch.object(pf, "fetch_ecmwf_index_text", return_value=idx), \
+             mock.patch.object(pf, "fetch_ecmwf_with_fallback", return_value=b"grib") as fetch, \
+             mock.patch.object(pf, "decode_grib2_message", return_value=decoded) as decode:
+            a = pf.fetch_ecmwf_2t_global(run, 0)
+            b = pf.fetch_ecmwf_param_global(run, 0, "2t")
+            c = pf.fetch_ecmwf_2t_global(run, 0)
+        self.assertEqual(1, fetch.call_count)
+        self.assertEqual(1, decode.call_count)
+        self.assertIs(decoded, a)
+        self.assertIs(a, b)
+        self.assertIs(a, c)
+        self.assertFalse(hasattr(pf, "_ECMWF_2T_FIELD_CACHE"))
+
+
+class MainIncrementalUploadTest(unittest.TestCase):
+    def test_fast_layers_upload_before_slow_ecmwf_failure(self):
+        calls = []
+
+        def fake_gfs(now, existing, out_dir, force, region):
+            rel = Path("gfs/east-asia/20261219_00Z/f000.png")
+            path = out_dir / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"gfs")
+            return {"version": "20261219_00Z", "frames": [{"fhr": 0, "file": rel.as_posix()}]}, [path], True
+
+        def fake_ecmwf(*_args, **_kwargs):
+            raise RuntimeError("503 slow down")
+
+        def fake_upload(out_dir, files, manifest_plan=None):
+            calls.append([Path(f).resolve() for f in files])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "dist"
+            with mock.patch.object(sys, "argv", [
+                    "pack_feed.py", "--layers", "gfs,ecmwf", "--regions", "east-asia",
+                    "--out-dir", str(out), "--upload",
+                ]), \
+                 mock.patch.object(pf, "load_existing_manifest", return_value=(None, False)), \
+                 mock.patch.object(pf, "load_existing_region_manifest", return_value=(None, False)), \
+                 mock.patch.object(pf, "pack_gfs_layer", side_effect=fake_gfs), \
+                 mock.patch.object(pf, "pack_ecmwf_layer", side_effect=fake_ecmwf), \
+                 mock.patch.object(pf, "upload_to_r2", side_effect=fake_upload):
+                rc = pf.main()
+        self.assertEqual(0, rc)
+        self.assertTrue(calls)
+        first_call = [str(p) for p in calls[0]]
+        self.assertTrue(any(p.endswith("gfs/east-asia/20261219_00Z/f000.png") for p in first_call))
+        self.assertTrue(any(p.endswith("regions/east-asia/manifest.json") for p in first_call))
+        self.assertTrue(any(p.endswith("manifest.json") for p in first_call))
 
 
 if __name__ == "__main__":

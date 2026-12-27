@@ -18,6 +18,8 @@ on:
         type: boolean
         default: false
 
+# `contents: write` is only used by the zero-config fallback that force-pushes the
+# `feed-data` branch when R2_BUCKET is not configured; R2 mode only needs contents: read.
 permissions:
   contents: write
 

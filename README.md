@@ -2,7 +2,8 @@
 
 Public pipeline repository for the **SynopticWallpaper / SynopticWallpaper** Android live wallpaper.
 GitHub Actions pack upstream weather data into an app-ready CDN feed: a `manifest.json` plus
-immutable, versioned assets.
+versioned assets (radar/typhoons cached as immutable; GFS/ECMWF assets revalidated hourly because
+their replay-compatible paths may be rewritten when shard bounds change).
 
 ## Public legal pages
 
@@ -46,7 +47,7 @@ URLs are only retained as migration strings for already-installed prototypes.
 | S3 API endpoint | `https://<CLOUDFLARE_ACCOUNT_ID>.r2.cloudflarestorage.com` |
 | S3 bucket path | `s3://synopticwallaper-feed/` |
 | R2 API token | Account API token `synopticwallaper-feed-upload`, Object Read & Write, scoped to `synopticwallaper-feed` only |
-| Cache policy | versioned assets `public, max-age=604800, immutable`; manifests `public, max-age=60` |
+| Cache policy | radar/typhoon versioned assets `public, max-age=604800, immutable`; `gfs/` and `ecmwf/` assets `public, max-age=3600, must-revalidate` (same paths, safe to rewrite on bounds changes); manifests `public, max-age=60` (API Worker adds auth-aware `private`, `Vary`, `nosniff`) |
 
 R2 credentials are stored **only** as GitHub Actions repository secrets in
 `Pathsis/SynopticWallpaper-feed` — never commit secret keys to this repo:
@@ -59,9 +60,12 @@ R2 credentials are stored **only** as GitHub Actions repository secrets in
 - `R2_SECRET_ACCESS_KEY`
 
 When `R2_BUCKET` is present, both workflows skip loading/publishing the `feed-data` branch and
-upload changed files to R2 with the right `Content-Type` and `Cache-Control`. Existing manifests
-are read back directly from R2 (`get_object`), so unchanged layers are not repacked. Manifests use
-relative asset paths, which the app resolves against the API base URL.
+upload changed files to R2 with the right `Content-Type` and `Cache-Control`. `gfs/` and `ecmwf/`
+paths keep the stable app/ReplayHistory layout and use a 1-hour revalidated cache (not 7-day
+immutable), so a bounds-change repack replaces them safely. Existing manifests are read back
+directly from R2 (`get_object`), so unchanged layers are not repacked. Manifests use relative asset
+paths, which the app resolves against the API base URL. The API Worker also enforces
+`workers_dev = false` (custom domain only) and blocks internal objects such as `retention.json`.
 
 Deploy the API Worker and token from `feed-pipeline/`:
 
@@ -146,7 +150,9 @@ The root `manifest.json` is a small index of region shards:
     "north-america": { "bounds": {}, "manifest": "regions/north-america/manifest.json" },
     "europe": { "bounds": {}, "manifest": "regions/europe/manifest.json" },
     "oceania": { "bounds": {}, "manifest": "regions/oceania/manifest.json" },
-    "southeast-asia": { "bounds": {}, "manifest": "regions/southeast-asia/manifest.json" }
+    "southeast-asia": { "bounds": {}, "manifest": "regions/southeast-asia/manifest.json" },
+    "mediterranean": { "bounds": {}, "manifest": "regions/mediterranean/manifest.json" },
+    "central-asia": { "bounds": {}, "manifest": "regions/central-asia/manifest.json" }
   },
   "layers": { "...": "legacy East Asia mirror for old clients" }
 }
@@ -154,9 +160,11 @@ The root `manifest.json` is a small index of region shards:
 
 Each region shard carries only that region's layers and assets. The Android client picks the shard
 from the current city coordinates, downloads only that shard, and clears the previous region's
-cached layers when moving to another data shard. South Asia and Southeast Asia are framing
-subregions: South Asia reuses the East Asia shard, while Southeast Asia has its own
-`southeast-asia` shard covering Indonesia and islands south of the equator, plus a `mediterranean` shard (data bounds 20°W–50°E, 5–60°N; framing 12°W–42°E, 22–46°N).
+cached layers when moving to another data shard. South Asia reuses the East Asia shard. Shard data
+bounds are: `east-asia` 45–160°E / 0–70°N; `north-america` 155°E–45°W / 5–80°N (unwrapped
+-205..-45); `europe` -45..65 / 28–80°N; `oceania` 92–190°E / -55–0°N; `southeast-asia`
+78–150°E / -30–38°N (covers Indonesia south of the equator); `mediterranean` -38..54 / 5–66°N
+(framing 12°W–42°E / 22–46°N); `central-asia` 20–110°E / 12–74°N.
 
 ## Android client consumption notes
 
@@ -177,8 +185,8 @@ The packer code lives in [`feed-pipeline/`](feed-pipeline/README.md).
 
 ### Scheduler and retention (Cloudflare)
 
-- **Worker cron dispatcher:** `synoptic-feed-cron` (code: `feed-pipeline/worker-cron.js`, deployed URL
-  `https://synoptic-feed-cron.<workers-subdomain>.workers.dev`). Cron trigger `*/5 * * * *` UTC:
+- **Worker cron dispatcher:** `synoptic-feed-cron` (code: `feed-pipeline/worker-cron.js`; cron-trigger
+  only, `workers_dev = false` so it has no public URL). Cron trigger `*/5 * * * *` UTC:
   - every 5 min: `feed-radar.yml`
   - every 15 min (`minute % 15 == 0`): `feed-models.yml`; at `:00` one combined run includes
     `gfs,ecmwf,ecmwfmodel,hrrr,typhoons`, at `:15/:30/:45` only fast `hrrr,typhoons`
@@ -188,10 +196,14 @@ The packer code lives in [`feed-pipeline/`](feed-pipeline/README.md).
   workflow serialize. The radar pack step has a 7-minute hard timeout (job 10 min) and
   `pack_feed.py` stops RainViewer tile stitching after a 240 s budget, keeping existing frames so
   a slow/rate-limited tile CDN cannot turn the run red; logs run unbuffered. The models pack step
-  has a 6-minute hard timeout; ECMWF probes are cached per process and retries bounded (max 2 attempts, 20 s
-  timeout) so an upstream 503 storm cannot block radar for many minutes. The Worker secret binding
-  `GITHUB_TOKEN` should be a fine-grained token limited to `Pathsis/SynopticWallpaper-feed` with
-  Actions read/write (never commit the value).
+  has a 10-minute hard timeout (job 15 min); fast `gfs,fronts,hrrr,typhoons` run first and upload
+  immediately per region/group, then radar, then ECMWF (cached probes, bounded retries max 2
+  attempts / 20 s per request) so an upstream 503 storm cannot discard already-packed layers or
+  block radar for many minutes. The Worker secret binding `GITHUB_TOKEN` should be a fine-grained
+  token limited to `Pathsis/SynopticWallpaper-feed` with Actions read/write (never commit the
+  value). The cron Worker retries only network errors/429/5xx with a 15 s timeout and raises
+  failures for monitoring. All Workers set `workers_dev = false`; only custom domains (or the
+  cron trigger) are exposed.
 - **R2 lifecycle rule:** `expire-feed-assets-3d` deletes all bucket objects older than **3 days**
   (and keeps `Default Multipart Abort Rule`). Current manifests/assets are refreshed much faster
   than 3 days, and the typhoon asset gets a new UTC-dated path every day, so this bounds storage
@@ -200,12 +212,19 @@ The packer code lives in [`feed-pipeline/`](feed-pipeline/README.md).
   process exits non-zero and the workflow turns red, while partial failures still upload the
   successful layers, emit a GitHub `::warning` annotation and exit 0.
 - **Audit hardening (2026-12-24):** authenticated Worker responses use `Cache-Control: private`
-  with `Vary: Authorization, X-API-Key`; the cron Worker catches dispatch network errors and uses
-  `Promise.allSettled`; workflow dispatch inputs pass through env vars and character validation;
-  root manifest merges only explicitly changed layers; partial HRRR frame sets are rejected;
-  radar skip requires every slot to have the latest frame; missing NMC `typhoonList` keeps the
-  existing layer; all feed HTTP downloads enforce a total wall-clock deadline (slow trickle
-  bodies cannot hold a step until its hard timeout); feed tests install `libeccodes0` and Node 22.
+  with `Vary: Authorization, X-API-Key` and `X-Content-Type-Options: nosniff`; token check hashes
+  both sides with SHA-256 before a fixed-length comparison; non-manifest `HEAD` uses `bucket.head`;
+  `retention.json` is blocked; encoded path separators and invalid escapes are rejected. The cron
+  Worker catches dispatch network errors with `AbortSignal.timeout` and raises aggregate failures;
+  workflow dispatch inputs pass through env vars and validation; root manifest merges only changed
+  layers; GFS/ECMWF paths stay replay-compatible and use 1-hour revalidated caching instead of
+  7-day immutable; GFS records `pm25Available` so a failed GEFS PM2.5 fetch can be repaired without
+  waiting for the next cycle; radar skip requires every window frame, not only the latest; partial
+  HRRR frame sets are rejected; missing NMC `typhoonList` keeps the existing layer; all feed HTTP
+  downloads enforce a total wall-clock deadline (slow trickle bodies cannot hold a step until its
+  hard timeout); feed tests install `libeccodes0` and Node 22. Feed hardening: `pack_typhoons_layer`
+  caches one NMC fetch per process, RainViewer thread sessions are closed, and `clip_west` keeps
+  only contiguous line segments.
 
 ### MRMS frame window
 
