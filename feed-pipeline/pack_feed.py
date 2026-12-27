@@ -1178,7 +1178,11 @@ def pack_ecmwf_layer(
     (out_dir / rel_dir).mkdir(parents=True, exist_ok=True)
     written_files: list[Path] = []
     frames_by_step: dict[int, dict[str, Any]] = {}
-    same_version = bool(existing_layer and existing_layer.get("version") == version)
+    same_version = bool(
+        existing_layer
+        and existing_layer.get("version") == version
+        and existing_layer.get("bounds") == region_bounds(region)
+    )
     if same_version:
         for frame in (existing_layer or {}).get("frames", []):
             if isinstance(frame, dict) and frame.get("stepHours") in steps_to_pack:
@@ -1285,7 +1289,11 @@ def pack_ecmwf_model_layer(
     (out_dir / rel_dir).mkdir(parents=True, exist_ok=True)
     written_files: list[Path] = []
     frames_by_step: dict[int, dict[str, Any]] = {}
-    same_version = bool(existing_layer and existing_layer.get("version") == version)
+    same_version = bool(
+        existing_layer
+        and existing_layer.get("version") == version
+        and existing_layer.get("bounds") == region_bounds(region)
+    )
     if same_version:
         for frame in (existing_layer or {}).get("frames", []):
             if isinstance(frame, dict) and frame.get("stepHours") in steps_to_pack:

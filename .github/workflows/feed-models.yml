@@ -31,7 +31,7 @@ jobs:
     env:
       # Referenced through env in step conditions: the secrets context is not available in `if`
       R2_BUCKET: ${{ secrets.R2_BUCKET }}
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -53,9 +53,10 @@ jobs:
           cache-dependency-path: "feed-pipeline/requirements.txt"
 
       - name: Install system ecCodes library
+        timeout-minutes: 3
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libeccodes0
+          sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2 update -qq
+          sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2 install -y --no-install-recommends libeccodes0
 
       - name: Install Python dependencies
         run: pip install -r feed-pipeline/requirements.txt
@@ -68,7 +69,7 @@ jobs:
           fi
 
       - name: Probe and pack updated model layers
-        timeout-minutes: 6
+        timeout-minutes: 10
         env:
           PYTHONUNBUFFERED: "1"
           INPUT_LAYERS: ${{ inputs.layers }}
