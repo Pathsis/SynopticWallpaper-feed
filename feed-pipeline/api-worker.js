@@ -74,17 +74,17 @@ function authConfigured(env) {
   return Boolean(String(env.FEED_API_TOKEN || "").trim() || String(env.AUTH_JWT_SECRET || "").trim());
 }
 
-async function isAuthorized(request, env) {
+async function authContext(request, env) {
   const supplied = requestToken(request);
-  if (!supplied) return false;
+  if (!supplied) return null;
   const jwtSecret = String(env.AUTH_JWT_SECRET || "").trim();
   if (jwtSecret && supplied.split(".").length === 3) {
     const claims = await verifyAccessToken(supplied, jwtSecret);
-    if (claims) return true;
+    if (claims) return { kind: "jwt", plan: claims.plan || "free", claims };
   }
   const expected = String(env.FEED_API_TOKEN || "").trim();
-  if (!expected) return false;
-  return constantTimeEqual(supplied, expected);
+  if (expected && await constantTimeEqual(supplied, expected)) return { kind: "legacy", plan: "legacy" };
+  return null;
 }
 
 function isRainViewerRadarKey(key) {
@@ -162,27 +162,30 @@ export default {
       return jsonResponse({ error: "method_not_allowed" }, 405);
     }
 
-    const match = path.match(/^\/(v1|v2)(?:\/|$)/);
+    const match = path.match(/^(?:\/(pro|free))?\/(v1|v2)(?:\/|$)/);
     if (!match) {
       return jsonResponse({ error: "not_found" }, 404);
     }
-    const version = match[1];
+    const profile = match[1] || "";
+    const version = match[2];
     if (!API_VERSIONS.has(version)) {
       return jsonResponse({ error: "not_found" }, 404, version);
     }
+    const basePath = (profile ? `/${profile}` : "") + `/${version}/`;
 
-    if (path === `/${version}/health` || path === `/${version}/health/`) {
+    if (path === `${basePath}health` || path === `${basePath}health/`) {
       return jsonResponse(
-        { ok: true, apiVersion: version, authRequired: true, time: new Date().toISOString() },
+        { ok: true, apiVersion: version, authRequired: true, profile: profile || "legacy", time: new Date().toISOString() },
         200,
         version
       );
     }
 
-    if (path === `/${version}/app/config` || path === `/${version}/app/config/`) {
+    if (path === `${basePath}app/config` || path === `${basePath}app/config/`) {
       return jsonResponse(
         {
           apiVersion: version,
+          profile: profile || "legacy",
           minSupportedVersionCode: 0,
           authRequired: true,
           maintenance: false,
@@ -196,12 +199,21 @@ export default {
     if (!authConfigured(env)) {
       return jsonResponse({ error: "auth_not_configured" }, 503, version);
     }
-    if (!(await isAuthorized(request, env))) {
+    const auth = await authContext(request, env);
+    if (!auth) {
       return jsonResponse(
         { error: "unauthorized" },
         401,
         version,
         { "WWW-Authenticate": 'Bearer realm="synoptic-feed"' }
+      );
+    }
+    if (profile === "pro" && !(auth.kind === "jwt" && auth.plan === "pro")) {
+      return jsonResponse(
+        { error: "pro_required" },
+        403,
+        version,
+        { "WWW-Authenticate": 'Bearer realm="synoptic-pro"' }
       );
     }
 
@@ -210,7 +222,7 @@ export default {
     }
     let key;
     try {
-      key = decodeURIComponent(path.slice(`/${version}/`.length));
+      key = decodeURIComponent(path.slice(basePath.length));
     } catch {
       return jsonResponse({ error: "bad_path" }, 400, version);
     }
@@ -231,14 +243,24 @@ export default {
       return jsonResponse({ error: "storage_not_configured" }, 503, version);
     }
 
+    let storageKey = key;
+    if (profile === "free" || (auth.kind === "jwt" && auth.plan === "free")) {
+      // Free 2D dataset lives under free2d/ when published; fall back to the current object
+      // set until the legacy-2D feed has been populated.
+      storageKey = `free2d/${key}`;
+    }
+    async function fetchObject(candidateKey) {
+      if (request.method === "HEAD" && !isRegionManifestKey(candidateKey)) {
+        return bucket.head(candidateKey);
+      }
+      return bucket.get(candidateKey);
+    }
     let obj;
     try {
-      // Non-manifest HEAD probes use bucket.head() (no body fetched). Manifests still need the
-      // body to strip per-version layers and compute the ETag.
-      if (request.method === "HEAD" && !isRegionManifestKey(key)) {
-        obj = await bucket.head(key);
-      } else {
-        obj = await bucket.get(key);
+      obj = await fetchObject(storageKey);
+      if (!obj && storageKey !== key) {
+        storageKey = key;
+        obj = await fetchObject(storageKey);
       }
     } catch {
       return jsonResponse({ error: "storage_unavailable", key }, 502, version);

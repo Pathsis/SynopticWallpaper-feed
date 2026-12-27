@@ -97,9 +97,9 @@ def write_csv(rows, path: Path) -> None:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--count", type=int, default=1)
-    parser.add_argument("--plan", default="direct")
+    parser.add_argument("--plan", default="pro")
     parser.add_argument("--days", type=int, default=0, help="0 = never expires")
-    parser.add_argument("--max-devices", type=int, default=2)
+    parser.add_argument("--max-devices", type=int, default=1)
     parser.add_argument("--note", default="")
     parser.add_argument("--csv", type=Path, default=Path("codes.csv"))
     args = parser.parse_args(argv)

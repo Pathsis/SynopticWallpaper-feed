@@ -11,20 +11,24 @@
 
 const ACCESS_TTL_SEC = 30 * 60;
 const REFRESH_TTL_SEC = 180 * 24 * 60 * 60;
+const GUEST_TTL_SEC = 12 * 60 * 60;
+const REBIND_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const JWT_ISSUER = "synoptic-auth";
 const MAX_BODY_BYTES = 4096;
 const CODE_MAX_LEN = 64;
 const DEVICE_ID_RE = /^[A-Za-z0-9._:-]{8,128}$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const hmacKeyCache = new Map();
 
 class HttpError extends Error {
-  constructor(status, error) {
+  constructor(status, error, extra = undefined) {
     super(error);
     this.status = status;
     this.error = error;
+    this.extra = extra;
   }
 }
 
@@ -67,6 +71,25 @@ function randomToken(bytes = 32) {
   const raw = new Uint8Array(bytes);
   crypto.getRandomValues(raw);
   return bytesToBase64Url(raw);
+}
+
+
+export function normalizeEmail(raw) {
+  return String(raw || "").trim().toLowerCase();
+}
+
+export function isValidEmail(email) {
+  return email.length >= 5 && email.length <= 254 && EMAIL_RE.test(email);
+}
+
+async function hmacHex(secret, value) {
+  const signature = await crypto.subtle.sign("HMAC", await hmacKey(secret), encoder.encode(value));
+  return Array.from(new Uint8Array(signature)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function emailHash(env, email) {
+  const secret = String(env.AUTH_EMAIL_SECRET || env.AUTH_JWT_SECRET || "");
+  return hmacHex(secret, `synoptic-email:${email}`);
 }
 
 async function sha256Hex(value) {
@@ -143,10 +166,15 @@ async function readJsonBody(request) {
   return body;
 }
 
+function requireJwtSecret(env) {
+  const secret = String(env.AUTH_JWT_SECRET || "");
+  if (!secret) throw new HttpError(503, "auth_not_configured");
+  return secret;
+}
+
 function requireConfig(env) {
-  if (!env.AUTH_DB || !String(env.AUTH_JWT_SECRET || "")) {
-    throw new HttpError(503, "auth_not_configured");
-  }
+  requireJwtSecret(env);
+  if (!env.AUTH_DB) throw new HttpError(503, "auth_not_configured");
   return env.AUTH_DB;
 }
 
@@ -157,7 +185,7 @@ async function issueAccessToken(env, codeRow, deviceId, nowMs) {
       iss: JWT_ISSUER,
       sub: deviceId,
       code: codeRow.id,
-      plan: codeRow.plan || "direct",
+      plan: codeRow.plan || "pro",
       iat: nowSec,
       exp: nowSec + ACCESS_TTL_SEC,
     },
@@ -179,7 +207,7 @@ async function issueTokens(env, db, codeRow, deviceId, deviceHash, nowMs) {
     accessToken,
     refreshToken,
     accessExpiresAt: nowMs + ACCESS_TTL_SEC * 1000,
-    plan: codeRow.plan || "direct",
+    plan: codeRow.plan || "pro",
     licenseExpiresAt: codeRow.expires_at ?? null,
   };
 }
@@ -188,21 +216,34 @@ async function activate(request, env, nowMs = Date.now()) {
   const db = requireConfig(env);
   const body = await readJsonBody(request);
   const code = normalizeActivationCode(body.code);
+  const email = normalizeEmail(body.email);
   const deviceId = String(body.deviceId || "").trim();
   const deviceName = String(body.deviceName || "").trim().slice(0, 80);
   if (code.length < 8 || code.length > CODE_MAX_LEN) throw new HttpError(400, "invalid_code");
+  if (!isValidEmail(email)) throw new HttpError(400, "invalid_email");
   if (!DEVICE_ID_RE.test(deviceId)) throw new HttpError(400, "invalid_device");
 
   const codeHash = await sha256Hex(code);
+  const eHash = await emailHash(env, email);
   const deviceHash = await sha256Hex(deviceId);
   const codeRow = await db
     .prepare(
-      "SELECT id, plan, max_devices, expires_at, revoked_at FROM activation_codes WHERE code_hash = ?"
+      "SELECT id, plan, max_devices, expires_at, revoked_at, email_hash, last_rebind_at FROM activation_codes WHERE code_hash = ?"
     )
     .bind(codeHash)
     .first();
   if (!codeRow || codeRow.revoked_at != null || (codeRow.expires_at != null && codeRow.expires_at <= nowMs)) {
     throw new HttpError(400, "invalid_code");
+  }
+  if (codeRow.email_hash != null && codeRow.email_hash !== eHash) {
+    throw new HttpError(403, "email_mismatch");
+  }
+  if (codeRow.email_hash == null) {
+    await db
+      .prepare("UPDATE activation_codes SET email_hash = ? WHERE id = ? AND email_hash IS NULL")
+      .bind(eHash, codeRow.id)
+      .run();
+    codeRow.email_hash = eHash;
   }
 
   let device = await db
@@ -216,23 +257,60 @@ async function activate(request, env, nowMs = Date.now()) {
       .bind(nowMs, deviceName, device.id)
       .run();
   } else {
-    const newId = `dev_${crypto.randomUUID()}`;
-    const result = await db
-      .prepare(
-        `INSERT INTO devices (id, code_id, device_hash, device_name, bound_at, last_seen_at, revoked_at)
-         SELECT ?, ?, ?, ?, ?, ?, NULL
-         WHERE (SELECT COUNT(*) FROM devices WHERE code_id = ? AND revoked_at IS NULL) < ?`
-      )
-      .bind(newId, codeRow.id, deviceHash, deviceName, nowMs, nowMs, codeRow.id, codeRow.max_devices)
-      .run();
-    if (!result || !result.meta || result.meta.changes !== 1) {
-      throw new HttpError(403, "device_limit_reached");
+    const active = await db
+      .prepare("SELECT id FROM devices WHERE code_id = ? AND revoked_at IS NULL")
+      .bind(codeRow.id)
+      .all();
+    const activeDevices = active?.results || [];
+    if (activeDevices.length >= Number(codeRow.max_devices || 1)) {
+      if (Number(codeRow.max_devices || 1) === 1 && activeDevices.length >= 1) {
+        if (codeRow.last_rebind_at != null && nowMs - codeRow.last_rebind_at < REBIND_COOLDOWN_MS) {
+          throw new HttpError(429, "rebind_cooldown", codeRow.last_rebind_at + REBIND_COOLDOWN_MS);
+        }
+        for (const old of activeDevices) {
+          await db.prepare("UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").bind(nowMs, old.id).run();
+          await db.prepare("UPDATE refresh_tokens SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL").bind(nowMs, old.id).run();
+        }
+        await db
+          .prepare("UPDATE activation_codes SET last_rebind_at = ?, rebind_count = COALESCE(rebind_count, 0) + 1 WHERE id = ?")
+          .bind(nowMs, codeRow.id)
+          .run();
+      } else {
+        throw new HttpError(403, "device_limit_reached");
+      }
     }
+    const newId = `dev_${crypto.randomUUID()}`;
+    await db
+      .prepare(
+        "INSERT INTO devices (id, code_id, device_hash, device_name, bound_at, last_seen_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, NULL)"
+      )
+      .bind(newId, codeRow.id, deviceHash, deviceName, nowMs, nowMs)
+      .run();
     device = { id: newId };
   }
 
-  const tokens = await issueTokens(env, db, codeRow, device.id, deviceHash, nowMs);
+  const tokens = await issueTokens(env, db, { ...codeRow, plan: codeRow.plan || "pro" }, device.id, deviceHash, nowMs);
   return jsonResponse(tokens, 200);
+}
+
+async function guest(request, env, nowMs = Date.now()) {
+  const secret = requireJwtSecret(env);
+  const body = await readJsonBody(request);
+  const deviceId = String(body.deviceId || "").trim();
+  if (!DEVICE_ID_RE.test(deviceId)) throw new HttpError(400, "invalid_device");
+  const deviceHash = await sha256Hex(deviceId);
+  const nowSec = Math.floor(nowMs / 1000);
+  const accessToken = await signAccessToken(
+    {
+      iss: JWT_ISSUER,
+      sub: `guest_${deviceHash.slice(0, 24)}`,
+      plan: "free",
+      iat: nowSec,
+      exp: nowSec + GUEST_TTL_SEC,
+    },
+    secret
+  );
+  return jsonResponse({ accessToken, accessExpiresAt: (nowSec + GUEST_TTL_SEC) * 1000, plan: "free" }, 200);
 }
 
 async function refresh(request, env, nowMs = Date.now()) {
@@ -278,7 +356,7 @@ async function refresh(request, env, nowMs = Date.now()) {
     .bind(nowMs, row.device_id)
     .run();
 
-  const codeRow = { id: row.code_id, plan: row.plan, expires_at: row.code_expires_at };
+  const codeRow = { id: row.code_id, plan: row.plan || "pro", expires_at: row.code_expires_at };
   const tokens = await issueTokens(env, db, codeRow, row.device_id, deviceHash, nowMs);
   return jsonResponse(tokens, 200);
 }
@@ -294,16 +372,21 @@ export async function handleAuthRequest(request, env) {
     return jsonResponse({ ok: true, service: "synoptic-auth" });
   }
 
-  if (path === "/auth/activate" || path === "/auth/refresh") {
+  if (path === "/auth/activate" || path === "/auth/refresh" || path === "/auth/guest") {
     if (request.method !== "POST") {
       return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "POST" });
     }
     try {
+      if (path === "/auth/guest") return await guest(request, env);
       return path === "/auth/activate"
         ? await activate(request, env)
         : await refresh(request, env);
     } catch (error) {
-      if (error instanceof HttpError) return jsonResponse({ error: error.error }, error.status);
+      if (error instanceof HttpError) {
+        const body = { error: error.error };
+        if (error.extra !== undefined) body.nextRebindAt = error.extra;
+        return jsonResponse(body, error.status);
+      }
       console.error("auth service error", error);
       return jsonResponse({ error: "server_error" }, 500);
     }

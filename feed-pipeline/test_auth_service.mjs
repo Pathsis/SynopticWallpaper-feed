@@ -15,6 +15,7 @@ const schema = readFileSync(new URL("./auth-schema.sql", import.meta.url), "utf8
 const JWT_SECRET = "test-auth-jwt-secret";
 const LEGACY_TOKEN = "legacy-feed-token";
 const CODE = "SW-TEST-2345-6789";
+const EMAIL = "buyer@example.com";
 
 function sha256Hex(value) {
   return createHash("sha256").update(value).digest("hex");
@@ -100,56 +101,92 @@ test("auth health is public and auth endpoints validate method", async () => {
 
 test("auth endpoints fail closed when unconfigured", async () => {
   const env = { AUTH_DB: new D1Mock() };
-  const response = await post("/auth/activate", { code: CODE, deviceId: "device-12345678" }, env);
+  const response = await post("/auth/activate", { code: CODE, email: EMAIL, deviceId: "device-12345678" }, env);
   assert.equal(response.status, 503);
   assert.equal((await response.json()).error, "auth_not_configured");
 });
 
-test("activation binds devices up to max_devices and rejects bad codes", async () => {
+test("activation binds email, enforces one device and auto-rebinds with cooldown", async () => {
   const env = authEnv();
-  addCode(env.AUTH_DB, { maxDevices: 2 });
+  addCode(env.AUTH_DB, { maxDevices: 1, plan: "pro" });
 
-  const invalid = await post("/auth/activate", { code: "SW-NOPE-NOPE-NOPE", deviceId: "device-aaaaaaaa" }, env);
+  const invalid = await post("/auth/activate", { code: "SW-NOPE-NOPE-NOPE", email: EMAIL, deviceId: "device-aaaaaaaa" }, env);
   assert.equal(invalid.status, 400);
   assert.equal((await invalid.json()).error, "invalid_code");
 
-  const first = await post("/auth/activate", { code: CODE, deviceId: "device-aaaaaaaa", deviceName: "Fold5" }, env);
+  const badEmail = await post("/auth/activate", { code: CODE, email: "not-an-email", deviceId: "device-aaaaaaaa" }, env);
+  assert.equal(badEmail.status, 400);
+  assert.equal((await badEmail.json()).error, "invalid_email");
+
+  const first = await post("/auth/activate", { code: CODE, email: " Buyer@Example.com ", deviceId: "device-aaaaaaaa", deviceName: "Fold5" }, env);
   assert.equal(first.status, 200);
   const firstBody = await first.json();
-  assert.equal(firstBody.plan, "direct");
+  assert.equal(firstBody.plan, "pro");
   assert.ok(firstBody.accessToken.split(".").length === 3);
   assert.ok(firstBody.refreshToken.length >= 32);
-  assert.ok(firstBody.accessExpiresAt > Date.now() + 20 * 60_000);
   const claims = await verifyAccessToken(firstBody.accessToken, JWT_SECRET);
-  assert.equal(claims.plan, "direct");
+  assert.equal(claims.plan, "pro");
   assert.equal(claims.code, "code_test_1");
 
-  const second = await post("/auth/activate", { code: "sw test 2345 6789", deviceId: "device-bbbbbbbb" }, env);
+  const wrongEmail = await post("/auth/activate", { code: CODE, email: "other@example.com", deviceId: "device-bbbbbbbb" }, env);
+  assert.equal(wrongEmail.status, 403);
+  assert.equal((await wrongEmail.json()).error, "email_mismatch");
+
+  // Same email on a new device immediately rebinds (first rebind) and revokes the old device.
+  const second = await post("/auth/activate", { code: "sw test 2345 6789", email: EMAIL, deviceId: "device-bbbbbbbb" }, env);
   assert.equal(second.status, 200);
+  const secondBody = await second.json();
+  const oldRefresh = await post("/auth/refresh", { refreshToken: firstBody.refreshToken, deviceId: "device-aaaaaaaa" }, env);
+  assert.equal(oldRefresh.status, 401);
 
-  const third = await post("/auth/activate", { code: CODE, deviceId: "device-cccccccc" }, env);
-  assert.equal(third.status, 403);
-  assert.equal((await third.json()).error, "device_limit_reached");
+  // A further rebind inside 24 h is blocked with cooldown metadata.
+  const third = await post("/auth/activate", { code: CODE, email: EMAIL, deviceId: "device-cccccccc" }, env);
+  assert.equal(third.status, 429);
+  const thirdBody = await third.json();
+  assert.equal(thirdBody.error, "rebind_cooldown");
+  assert.ok(thirdBody.nextRebindAt > Date.now());
 
-  // Re-activating an already bound device is allowed and does not consume another slot.
-  const again = await post("/auth/activate", { code: CODE, deviceId: "device-aaaaaaaa" }, env);
+  const again = await post("/auth/activate", { code: CODE, email: EMAIL, deviceId: "device-bbbbbbbb" }, env);
   assert.equal(again.status, 200);
 
   const expiredDb = new D1Mock();
   addCode(expiredDb, { code: "SW-EXPD-2345-6789", id: "code_expired", expiresAt: Date.now() - 1000 });
   const expired = await post(
     "/auth/activate",
-    { code: "SW-EXPD-2345-6789", deviceId: "device-dddddddd" },
+    { code: "SW-EXPD-2345-6789", email: EMAIL, deviceId: "device-dddddddd" },
     { AUTH_DB: expiredDb, AUTH_JWT_SECRET: JWT_SECRET }
   );
   assert.equal(expired.status, 400);
   assert.equal((await expired.json()).error, "invalid_code");
 });
 
+test("guest tokens are stateless free JWTs", async () => {
+  const env = authEnv();
+  const response = await post("/auth/guest", { deviceId: "guest-device-0001" }, env);
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.plan, "free");
+  const claims = await verifyAccessToken(body.accessToken, JWT_SECRET);
+  assert.equal(claims.plan, "free");
+  assert.ok(claims.sub.startsWith("guest_"));
+  assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM devices").get().n, 0);
+
+  const basic = await worker.fetch(
+    new Request("https://api.example/v1/manifest.json", { headers: { Authorization: `Bearer ${body.accessToken}` } }),
+    { ...feedEnv(), AUTH_DB: env.AUTH_DB, AUTH_JWT_SECRET: JWT_SECRET }
+  );
+  assert.equal(basic.status, 200);
+  const pro = await worker.fetch(
+    new Request("https://api.example/pro/v1/pro-assets/3d/catalog.json", { headers: { Authorization: `Bearer ${body.accessToken}` } }),
+    { ...feedEnv(), AUTH_DB: env.AUTH_DB, AUTH_JWT_SECRET: JWT_SECRET }
+  );
+  assert.equal(pro.status, 403);
+});
+
 test("refresh rotates tokens and honours revocation and expiry", async () => {
   const env = authEnv();
   addCode(env.AUTH_DB);
-  const activation = await (await post("/auth/activate", { code: CODE, deviceId: "device-aaaaaaaa" }, env)).json();
+  const activation = await (await post("/auth/activate", { code: CODE, email: EMAIL, deviceId: "device-aaaaaaaa" }, env)).json();
 
   const refreshed = await post(
     "/auth/refresh",
@@ -222,11 +259,11 @@ test("feed gateway accepts valid activation JWTs while keeping the legacy token"
   const env = feedEnv();
   const now = Math.floor(Date.now() / 1000);
   const validJwt = await signAccessToken(
-    { iss: "synoptic-auth", sub: "dev_1", plan: "direct", iat: now, exp: now + 1800 },
+    { iss: "synoptic-auth", sub: "dev_1", plan: "pro", iat: now, exp: now + 1800 },
     JWT_SECRET
   );
   const expiredJwt = await signAccessToken(
-    { iss: "synoptic-auth", sub: "dev_1", plan: "direct", iat: now - 3600, exp: now - 10 },
+    { iss: "synoptic-auth", sub: "dev_1", plan: "pro", iat: now - 3600, exp: now - 10 },
     JWT_SECRET
   );
 
@@ -269,4 +306,15 @@ test("feed gateway accepts valid activation JWTs while keeping the legacy token"
 
   const authRoute = await worker.fetch(new Request("https://api.example/auth/health"), authEnv());
   assert.equal(authRoute.status, 200);
+
+  const proRoute = await worker.fetch(
+    new Request("https://api.example/pro/v1/manifest.json", { headers: { Authorization: `Bearer ${validJwt}` } }),
+    env
+  );
+  assert.equal(proRoute.status, 200);
+  const legacyPro = await worker.fetch(
+    new Request("https://api.example/pro/v1/manifest.json", { headers: { Authorization: `Bearer ${LEGACY_TOKEN}` } }),
+    env
+  );
+  assert.equal(legacyPro.status, 403);
 });

@@ -23,7 +23,7 @@ class AuthCodesTest(unittest.TestCase):
             proc = subprocess.run(
                 [
                     sys.executable, str(SCRIPT), "--count", "2", "--days", "365",
-                    "--max-devices", "2", "--note", "o'neil", "--csv", str(csv_path),
+                    "--max-devices", "1", "--note", "o'neil", "--csv", str(csv_path),
                 ],
                 check=True, capture_output=True, text=True
             )
