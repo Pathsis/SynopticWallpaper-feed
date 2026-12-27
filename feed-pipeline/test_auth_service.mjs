@@ -30,6 +30,7 @@ class D1Mock {
   prepare(sql) {
     const statement = this.db.prepare(sql);
     const adapter = {
+      dbStatement: statement,
       values: [],
       bind(...values) {
         this.values = values;
@@ -47,6 +48,10 @@ class D1Mock {
       },
     };
     return adapter;
+  }
+
+  async batch(statements) {
+    return statements.map((adapter) => adapter.dbStatement.run(...adapter.values));
   }
 
   exec(sql, ...params) {

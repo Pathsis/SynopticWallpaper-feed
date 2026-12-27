@@ -365,17 +365,31 @@ async function refresh(request, env, nowMs = Date.now()) {
     throw new HttpError(401, "invalid_refresh");
   }
 
-  await db
-    .prepare("UPDATE refresh_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL")
-    .bind(nowMs, tokenHash)
-    .run();
-  await db
-    .prepare("UPDATE devices SET last_seen_at = ? WHERE id = ?")
-    .bind(nowMs, row.device_id)
-    .run();
-
   const codeRow = { id: row.code_id, plan: row.plan || "pro", expires_at: row.code_expires_at };
-  const tokens = await issueTokens(env, db, codeRow, row.device_id, deviceHash, nowMs);
+  const nextRefreshToken = randomToken(32);
+  const refreshHash = await sha256Hex(nextRefreshToken);
+  const accessToken = await issueAccessToken(env, codeRow, row.device_id, nowMs);
+  const tokens = {
+    accessToken,
+    refreshToken: nextRefreshToken,
+    accessExpiresAt: nowMs + ACCESS_TTL_SEC * 1000,
+    plan: codeRow.plan || "pro",
+    licenseExpiresAt: codeRow.expires_at ?? null,
+  };
+  const statements = [
+    db.prepare("UPDATE refresh_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL")
+      .bind(nowMs, tokenHash),
+    db.prepare(
+      "INSERT INTO refresh_tokens (token_hash, device_id, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, NULL)"
+    ).bind(refreshHash, row.device_id, nowMs, nowMs + REFRESH_TTL_SEC * 1000),
+    db.prepare("UPDATE devices SET last_seen_at = ? WHERE id = ?").bind(nowMs, row.device_id),
+  ];
+  if (typeof db.batch === "function") {
+    // Atomic rotation: either the old token is revoked and the new one stored, or neither changes.
+    await db.batch(statements);
+  } else {
+    for (const statement of statements) await statement.run();
+  }
   return jsonResponse(tokens, 200);
 }
 
