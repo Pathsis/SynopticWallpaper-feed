@@ -82,17 +82,17 @@ export function isValidEmail(email) {
   return email.length >= 5 && email.length <= 254 && EMAIL_RE.test(email);
 }
 
-async function hmacHex(secret, value) {
+export async function hmacHex(secret, value) {
   const signature = await crypto.subtle.sign("HMAC", await hmacKey(secret), encoder.encode(value));
   return Array.from(new Uint8Array(signature)).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function emailHash(env, email) {
+export async function emailHash(env, email) {
   const secret = String(env.AUTH_EMAIL_SECRET || env.AUTH_JWT_SECRET || "");
   return hmacHex(secret, `synoptic-email:${email}`);
 }
 
-async function sha256Hex(value) {
+export async function sha256Hex(value) {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
   return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
 }

@@ -17,3 +17,6 @@ bucket_name = "synopticwallaper-feed"
 binding = "AUTH_DB"
 database_name = "synoptic-auth"
 database_id = "5d2bfffb-a82e-45c1-ae0f-28b6daa1b01f"
+
+[triggers]
+crons = ["*/10 * * * *"]

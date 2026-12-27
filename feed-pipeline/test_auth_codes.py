@@ -1,4 +1,7 @@
+import hashlib
+import hmac
 import importlib.util
+import os
 import subprocess
 import sys
 import tempfile
@@ -37,6 +40,40 @@ class AuthCodesTest(unittest.TestCase):
                 self.assertIn(auth_codes.hash_code(code), proc.stdout)
             self.assertIn("o''neil", proc.stdout)
             self.assertEqual(2, proc.stdout.count("INSERT INTO activation_codes"))
+
+    def test_email_prebinding_requires_secret_and_hashes_email(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "codes.csv"
+            env = {k: v for k, v in os.environ.items() if k not in ("AUTH_EMAIL_SECRET", "AUTH_JWT_SECRET")}
+            missing = subprocess.run(
+                [sys.executable, str(SCRIPT), "--email", "Buyer@Example.com", "--csv", str(csv_path)],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(0, missing.returncode)
+            self.assertIn("AUTH_EMAIL_SECRET", missing.stderr)
+
+            env["AUTH_EMAIL_SECRET"] = "test-email-secret"
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), "--email", " Buyer@Example.com ", "--days", "365",
+                 "--csv", str(csv_path)],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            expected = hmac.new(
+                b"test-email-secret", b"synoptic-email:buyer@example.com", hashlib.sha256
+            ).hexdigest()
+            self.assertIn(expected, proc.stdout)
+            self.assertNotIn("buyer@example.com", proc.stdout)
+            rows = csv_path.read_text(encoding="utf-8").strip().splitlines()
+            self.assertIn("email", rows[0])
+            self.assertIn("buyer@example.com", rows[1])
+            self.assertIn(expected, proc.stdout)
+
+            multi = subprocess.run(
+                [sys.executable, str(SCRIPT), "--email", "buyer@example.com", "--count", "2",
+                 "--csv", str(csv_path)],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(0, multi.returncode)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,8 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import hmac
+import os
 import secrets
 import sys
 import time
@@ -33,6 +35,15 @@ def hash_code(raw: str) -> str:
     return hashlib.sha256(normalize_code(raw).encode("utf-8")).hexdigest()
 
 
+def normalize_email(raw: str) -> str:
+    return (raw or "").strip().lower()
+
+
+def email_hash(email: str, secret: str) -> str:
+    message = f"synoptic-email:{normalize_email(email)}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
 def generate_code(groups: int = 4, group_len: int = 4) -> str:
     parts = ["".join(secrets.choice(ALPHABET) for _ in range(group_len)) for _ in range(groups)]
     return "SW-" + "-".join(parts)
@@ -42,7 +53,7 @@ def sql_escape(text: str) -> str:
     return text.replace("'", "''")
 
 
-def build_rows(count: int, plan: str, days: int | None, max_devices: int, note: str):
+def build_rows(count: int, plan: str, days: int | None, max_devices: int, note: str, email_hash_value: str | None = None):
     now_ms = int(time.time() * 1000)
     expires_at = now_ms + days * 86_400_000 if days and days > 0 else None
     rows = []
@@ -58,6 +69,7 @@ def build_rows(count: int, plan: str, days: int | None, max_devices: int, note: 
                 "max_devices": max_devices,
                 "expires_at": expires_at,
                 "note": note,
+                "email_hash": email_hash_value,
                 "created_at": now_ms,
             }
         )
@@ -69,11 +81,14 @@ def to_sql(rows) -> str:
     for row in rows:
         expires = "NULL" if row["expires_at"] is None else str(row["expires_at"])
         note = "NULL" if not row["note"] else "'" + sql_escape(row["note"]) + "'"
+        email_hash_sql = "NULL"
+        if row.get("email_hash"):
+            email_hash_sql = "'" + sql_escape(row["email_hash"]) + "'"
         lines.append(
             "INSERT INTO activation_codes "
-            "(id, code_hash, plan, max_devices, expires_at, revoked_at, note, created_at) "
+            "(id, code_hash, plan, max_devices, expires_at, revoked_at, email_hash, note, created_at) "
             f"VALUES ('{sql_escape(row['id'])}', '{row['hash']}', '{sql_escape(row['plan'])}', "
-            f"{row['max_devices']}, {expires}, NULL, {note}, {row['created_at']});"
+            f"{row['max_devices']}, {expires}, NULL, {email_hash_sql}, {note}, {row['created_at']});"
         )
     return "\n".join(lines) + ("\n" if lines else "")
 
@@ -82,7 +97,7 @@ def write_csv(rows, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["code", "id", "plan", "max_devices", "expires_at", "note"])
+        writer.writerow(["code", "id", "plan", "max_devices", "expires_at", "note", "email"])
         for row in rows:
             expires = (
                 datetime.fromtimestamp(row["expires_at"] / 1000, tz=timezone.utc).isoformat()
@@ -90,7 +105,10 @@ def write_csv(rows, path: Path) -> None:
                 else "never"
             )
             writer.writerow(
-                [row["code"], row["id"], row["plan"], row["max_devices"], expires, row["note"]]
+                [
+                    row["code"], row["id"], row["plan"], row["max_devices"], expires, row["note"],
+                    row.get("email") or "",
+                ]
             )
 
 
@@ -101,13 +119,28 @@ def main(argv=None) -> int:
     parser.add_argument("--days", type=int, default=0, help="0 = never expires")
     parser.add_argument("--max-devices", type=int, default=1)
     parser.add_argument("--note", default="")
+    parser.add_argument("--email", default="", help="pre-bind this buyer email (requires --count 1 and AUTH_EMAIL_SECRET or AUTH_JWT_SECRET env)")
     parser.add_argument("--csv", type=Path, default=Path("codes.csv"))
     args = parser.parse_args(argv)
     if args.count < 1 or args.count > 100000:
         parser.error("--count must be between 1 and 100000")
     if args.max_devices < 1 or args.max_devices > 20:
         parser.error("--max-devices must be between 1 and 20")
-    rows = build_rows(args.count, args.plan, args.days, args.max_devices, args.note)
+    email = normalize_email(args.email)
+    email_hash_value = None
+    if email:
+        if args.count != 1:
+            parser.error("--email requires --count 1")
+        if "@" not in email or "." not in email.split("@", 1)[-1]:
+            parser.error("--email must look like an email address")
+        secret = os.environ.get("AUTH_EMAIL_SECRET") or os.environ.get("AUTH_JWT_SECRET") or ""
+        if not secret:
+            parser.error("--email requires AUTH_EMAIL_SECRET or AUTH_JWT_SECRET in the environment")
+        email_hash_value = email_hash(email, secret)
+    rows = build_rows(args.count, args.plan, args.days, args.max_devices, args.note, email_hash_value)
+    if email:
+        for row in rows:
+            row["email"] = email
     write_csv(rows, args.csv)
     sys.stdout.write(to_sql(rows))
     print(f"wrote {len(rows)} plaintext codes to {args.csv}", file=sys.stderr)

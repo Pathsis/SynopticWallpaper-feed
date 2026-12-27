@@ -13,7 +13,8 @@ CREATE TABLE IF NOT EXISTS activation_codes (
   last_rebind_at INTEGER,
   rebind_count INTEGER NOT NULL DEFAULT 0,
   note TEXT,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  order_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS devices (
@@ -40,3 +41,25 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_device
   ON refresh_tokens (device_id, revoked_at);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_activation_codes_order
+  ON activation_codes(order_id) WHERE order_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS afdian_orders (
+  out_trade_no TEXT PRIMARY KEY,
+  user_id TEXT,
+  plan_id TEXT,
+  product_type INTEGER,
+  sku_id TEXT,
+  status TEXT NOT NULL,
+  code_id TEXT,
+  email_hash TEXT,
+  error TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  message_sent_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_afdian_orders_status
+  ON afdian_orders(status);

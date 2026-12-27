@@ -14,7 +14,7 @@
 > - 区域：`east-asia`、`north-america`、`europe`、`oceania`、`southeast-asia`、`mediterranean`、`central-asia`；图层：`gfs`、`fronts`、`ecmwfTemp`、`ecmwfModel`、`hrrr`、`radar`、`radarUs`、`radarEu`、`typhoons`
 > - 方向不变量：所有 3-panel 模型 PNG 与雷达 PNG 都是北在上（row 0 = 北）；HRRR/DWD 采样后需 `[::-1, :]` 翻转；大洋洲西槽位南界 `-55.776573`
 > - 2026-12-24 已实测：未带 token 请求 API 返回 401；带 token 的 `/v1`、`/v2` manifest 与资产返回 200（V2 屏蔽 RainViewer 雷达）；App 1.12.109+ 仅走 API 网关
-> - 授权服务（2026-12-27 上线，直接分发版使用）：同一 `synoptic-api` Worker 提供 `GET /auth/health`、`POST /auth/activate`、`POST /auth/refresh`；D1 数据库 `synoptic-auth` 绑定 `AUTH_DB`（表结构 `auth-schema.sql`）；激活码只存 SHA-256 哈希，绑定设备数上限，签发 30 分钟 HS256 access JWT（`AUTH_JWT_SECRET`，`synoptic-api` 用于验证 feed 请求）与 180 天可轮换 refresh token。激活码生成脚本 `auth-codes.py`：`python3 auth-codes.py --count N --days 365 --max-devices 2 --note ... --csv codes.csv > codes.sql`，再 `wrangler d1 execute synoptic-auth --file=codes.sql --remote`（CSV 含明文码，勿提交仓库）。旧共享 `FEED_API_TOKEN` 仍保留兼容 Play/旧测试包，Play Billing 接入后再移除。
+> - 授权服务（直接分发版使用）：同一 `synoptic-api` Worker 提供 `/auth/health`、`/auth/guest`、`/auth/activate`、`/auth/refresh` 与 `/afdian/health`、`/afdian/webhook`（源码 `auth-service.js`、`afdian-service.js`）；D1 数据库 `synoptic-auth` 绑定 `AUTH_DB`（表结构 `auth-schema.sql`，升级见 `auth-migrations/`）；激活码只存 SHA-256 哈希，邮箱只存 HMAC 哈希，一码一邮箱绑定设备并支持 24h 冷却自动换绑；签发 30 分钟 HS256 access JWT（`AUTH_JWT_SECRET`）与 180 天可轮换 refresh token。爱发电订单通过签名 Webhook 自动派生一单一码并私信发码，Cron `*/10 * * * *` 对账补发；未配置 `AFDIAN_USER_ID`/`AFDIAN_TOKEN` 时自动 no-op。激活码生成脚本 `auth-codes.py` 支持 `--email` 预绑定；旧共享 `FEED_API_TOKEN` 仍保留兼容 Play/旧测试包。
 
 
 
@@ -22,22 +22,34 @@
 
 ## 授权服务（直接分发版）
 
-Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`，`api-worker.js` 优先路由）：
+Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/afdian/*`（源码 `afdian-service.js`），`api-worker.js` 优先路由：
 
 | 路由 | 说明 |
 | :--- | :--- |
 | `GET /auth/health` | 返回 `{ok:true, service:"synoptic-auth"}` |
-| `POST /auth/activate` | `{code, deviceId, deviceName?}` → 校验激活码哈希/有效期/设备上限，返回 `accessToken`、`refreshToken`、`accessExpiresAt`、`plan`、`licenseExpiresAt` |
+| `POST /auth/guest` | `{deviceId}` → 免登录免费 2D 用 guest JWT（`plan=free`，12h，不写 D1） |
+| `POST /auth/activate` | `{code, email, deviceId, deviceName?}` → 校验激活码哈希、预绑定邮箱哈希、有效期、一机一码自动换绑（24h 冷却），返回 `accessToken`、`refreshToken`、`accessExpiresAt`、`plan`、`licenseExpiresAt` |
 | `POST /auth/refresh` | `{refreshToken, deviceId}` → 轮换 refresh token 并返回新令牌；重放旧 token、设备不匹配、吊销/过期返回 401 |
+| `GET /afdian/health` | 返回 `{ok:true, service:"synoptic-afdian", configured}`（不泄露密钥） |
+| `POST /afdian/webhook` | 爱发电订单 Webhook：RSA-SHA256 验签 → 从订单自定义信息/留言提取买家邮箱 → 按订单号派生一单一码 → 预绑定 `email_hash` 写入 D1 → 调用爱发电 `send-msg` 自动私信把激活码发给买家 |
+| Cron `*/10 * * * *` | `api-worker.js` 的 `scheduled` 调 `reconcileAfdianOrders`：用 `query-order` 对账漏推订单并重试失败的私信发送（未配置爱发电密钥时自动 no-op） |
 
-- D1 绑定 `AUTH_DB` → 数据库 `synoptic-auth`，初始化：`wrangler d1 execute synoptic-auth --file=auth-schema.sql --remote`
-- 密钥：`wrangler secret put AUTH_JWT_SECRET -c wrangler.toml`（同一密钥用于签发 access JWT 与 feed 网关校验；旧 `FEED_API_TOKEN` 继续兼容）
-- 生成激活码（SQL 到 stdout，明文 CSV 勿提交）：
+- D1 绑定 `AUTH_DB` → 数据库 `synoptic-auth`，初始化：`wrangler d1 execute synoptic-auth --file=auth-schema.sql --remote`。旧数据库升级：`wrangler d1 execute synoptic-auth --file=auth-migrations/20261228-afdian-orders.sql --remote`（`activation_codes.order_id` + `afdian_orders` 表）。
+- 密钥（`wrangler secret put <NAME> -c wrangler.toml`）：
+  - `AUTH_JWT_SECRET`：签发/校验 30 分钟 access JWT（旧 `FEED_API_TOKEN` 继续兼容 Play/旧包）
+  - `AUTH_EMAIL_SECRET`：邮箱 HMAC 密钥（未设置时回退 `AUTH_JWT_SECRET`，建议独立设置）
+  - `AUTH_CODE_SECRET`：爱发电确定性发码 HMAC 密钥（未设置时回退 `AUTH_JWT_SECRET`；必须与 `AUTH_EMAIL_SECRET`/`AUTH_JWT_SECRET` 分开更稳）
+  - `AFDIAN_USER_ID` / `AFDIAN_TOKEN`：爱发电开发者后台 `https://afdian.com/dashboard/dev` 的创作者 user_id 与 API Token（只参与 OpenAPI 签名，不写入日志）
+- 邮箱/激活码：D1 只保存邮箱 `HMAC-SHA256("synoptic-email:"+email)` 与激活码 `SHA-256`，明文邮箱只用于当次派生/发私信，不落库；`afdian_orders` 记录处理状态（`fulfilled` / `send_failed` / `needs_review`）。
+- 爱发电商品配置：售卖商品（`product_type=1`，最低 ¥1）；开启“自定义信息收集”加必填“邮箱”字段，并提示买家下单时在留言/自定义信息填激活邮箱；**不要启用自动随机回复**。Webhook URL 配到 `https://api.synoptic.pathos.page/afdian/webhook`。
+- 可选环境变量：`AFDIAN_LICENSE_DAYS`（默认 `365`，`0` 表示永久，`expires_at` 目前从发码时间起算）；`AFDIAN_ALLOWED_SKU_IDS` / `AFDIAN_ALLOWED_PLAN_IDS`（逗号分隔，仅这些商品/方案发码）；`AFDIAN_RECONCILE_PAGES`（默认 2）、`AFDIAN_RECONCILE_LIMIT`（默认 20）。
+- 手动/预绑定发码（SQL 到 stdout，明文 CSV 勿提交；含 `--email` 时需本机环境变量 `AUTH_EMAIL_SECRET` 或 `AUTH_JWT_SECRET`，并生成对应 `email_hash`）：
   ```sh
-  python3 auth-codes.py --count 10 --days 365 --max-devices 2 --note "launch" --csv launch-codes.csv > launch-codes.sql
+  python3 auth-codes.py --count 10 --days 365 --max-devices 1 --note "launch" --csv launch-codes.csv > launch-codes.sql
+  AUTH_EMAIL_SECRET=... python3 auth-codes.py --email buyer@example.com --days 365 --note "afdian-order" --csv one.csv > one.sql
   wrangler d1 execute synoptic-auth --file=launch-codes.sql --remote
   ```
-- 吊销：`UPDATE activation_codes SET revoked_at = <ms> WHERE id = '...'` 或 `UPDATE devices SET revoked_at = <ms> WHERE code_id = '...'`；已签发 access JWT 最多 30 分钟后失效，refresh 立刻失败。
+- 吊销/退款：`UPDATE activation_codes SET revoked_at = <ms> WHERE order_id = '<out_trade_no>'`（或 `WHERE id = '...'`）并 `UPDATE devices SET revoked_at = <ms> WHERE code_id = '...'`；已签发 access JWT 最多 30 分钟后失效，refresh 立刻失败。
 
 ## 两种发布模式（自动切换）
 

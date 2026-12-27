@@ -45,4 +45,4 @@ jobs:
         run: python -m unittest discover -s feed-pipeline -p "test_*.py" -v
 
       - name: Run API and auth Worker unit tests
-        run: node --test feed-pipeline/test_api_worker.mjs feed-pipeline/test_auth_service.mjs
+        run: node --test feed-pipeline/test_api_worker.mjs feed-pipeline/test_auth_service.mjs feed-pipeline/test_afdian_service.mjs

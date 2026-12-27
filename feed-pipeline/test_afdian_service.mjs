@@ -1,0 +1,377 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createHash, createSign, generateKeyPairSync } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import {
+  afdianSign,
+  deriveActivationCode,
+  extractBuyerEmail,
+  md5Hex,
+  processAfdianOrder,
+  reconcileAfdianOrders,
+  verifyAfdianWebhookSignature,
+} from "./afdian-service.js";
+import { emailHash, normalizeActivationCode } from "./auth-service.js";
+import worker from "./api-worker.js";
+
+const schema = readFileSync(new URL("./auth-schema.sql", import.meta.url), "utf8");
+const JWT_SECRET = "test-jwt-secret";
+const EMAIL_SECRET = "test-email-secret";
+const CODE_SECRET = "test-code-secret";
+const AFDIAN_USER_ID = "creator-user-1";
+const AFDIAN_TOKEN = "afdian-api-token-xyz";
+
+const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const PUBLIC_KEY_PEM = publicKey.export({ type: "spki", format: "pem" });
+
+class D1Mock {
+  constructor() {
+    this.db = new DatabaseSync(":memory:");
+    this.db.exec(schema);
+  }
+
+  prepare(sql) {
+    const statement = this.db.prepare(sql);
+    return {
+      values: [],
+      bind(...values) {
+        this.values = values;
+        return this;
+      },
+      async first() {
+        return statement.get(...this.values) ?? null;
+      },
+      async run() {
+        const info = statement.run(...this.values);
+        return { success: true, meta: { changes: Number(info.changes) } };
+      },
+      async all() {
+        return { results: statement.all(...this.values) };
+      },
+    };
+  }
+
+  exec(sql, ...params) {
+    return this.db.prepare(sql).run(...params);
+  }
+}
+
+function baseOrder(overrides = {}) {
+  return {
+    out_trade_no: "2026122800012345",
+    user_id: "buyer-user-1",
+    user_private_id: "private-1",
+    plan_id: "",
+    month: 1,
+    total_amount: "1.00",
+    show_amount: "1.00",
+    status: 2,
+    remark: "邮箱：Buyer@Example.com",
+    redeem_id: "",
+    product_type: 1,
+    discount: "0.00",
+    sku_detail: [{ sku_id: "sku-pro-1", count: 1, name: "SynopticWallpaper Pro 3D 激活码", album_id: "", pic: "" }],
+    address_person: "",
+    address_phone: "",
+    address_address: "",
+    ...overrides,
+  };
+}
+
+function signWebhook(order, key = privateKey) {
+  const signString = `${order.out_trade_no || ""}${order.user_id || ""}${order.plan_id || ""}${order.total_amount || ""}`;
+  const signer = createSign("RSA-SHA256");
+  signer.update(signString);
+  return {
+    ec: 200,
+    em: "ok",
+    data: { type: "order", order, sign: signer.sign(key, "base64") },
+  };
+}
+
+function makeEnv(db = new D1Mock(), overrides = {}) {
+  return {
+    AUTH_DB: db,
+    AUTH_JWT_SECRET: JWT_SECRET,
+    AUTH_EMAIL_SECRET: EMAIL_SECRET,
+    AUTH_CODE_SECRET: CODE_SECRET,
+    FEED_API_TOKEN: "legacy-token",
+    AFDIAN_USER_ID,
+    AFDIAN_TOKEN,
+    AFDIAN_WEBHOOK_PUBLIC_KEY: PUBLIC_KEY_PEM,
+    AFDIAN_LICENSE_DAYS: "365",
+    ...overrides,
+  };
+}
+
+function mockAfdianFetch({ sendStatus = "ok", orderPages = [] } = {}) {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const body = JSON.parse(init.body || "{}");
+    calls.push({ url: String(url), body, params: JSON.parse(body.params || "{}") });
+    if (String(url).endsWith("/send-msg")) {
+      if (sendStatus === "fail") {
+        return new Response(JSON.stringify({ ec: 500001, em: "send failed" }), {
+          status: 200, headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ec: 200, em: "", data: {} }), {
+        status: 200, headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (String(url).endsWith("/query-order")) {
+      const page = Number(JSON.parse(body.params || "{}").page || 1);
+      const list = orderPages[page - 1] || [];
+      return new Response(JSON.stringify({
+        ec: 200,
+        em: "",
+        data: { list, total_count: list.length, total_page: Math.max(1, orderPages.length) },
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    return new Response(JSON.stringify({ ec: 404, em: "unexpected endpoint" }), {
+      status: 404, headers: { "Content-Type": "application/json" },
+    });
+  };
+  return { calls, fetchImpl };
+}
+
+async function postWebhook(env, payload) {
+  return worker.fetch(
+    new Request("https://api.example/afdian/webhook", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+    env
+  );
+}
+
+async function withGlobalFetch(fetchImpl, fn) {
+  const original = globalThis.fetch;
+  globalThis.fetch = fetchImpl;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+test("md5 and Afdian OpenAPI signatures match reference vectors", () => {
+  assert.equal(md5Hex(""), "d41d8cd98f00b204e9800998ecf8427e");
+  assert.equal(md5Hex("abc"), "900150983cd24fb0d6963f7d28e17f72");
+  assert.equal(md5Hex("hello"), "5d41402abc4b2a76b9719d911017c592");
+  assert.equal(md5Hex("中文激活码"), createHash("md5").update("中文激活码").digest("hex"));
+
+  const params = JSON.stringify({ a: 333 });
+  const expected = createHash("md5").update(`123params${params}ts1624339905user_idabc`).digest("hex");
+  assert.equal(afdianSign("123", "abc", params, 1624339905), expected);
+  assert.equal(afdianSign("123", "abc", params, 1624339905), "a4acc28b81598b7e5d84ebdc3e91710c");
+});
+
+test("activation codes derive deterministically per email and order", async () => {
+  const env = makeEnv();
+  const code = await deriveActivationCode(env, " Buyer@Example.com ", "order-1");
+  assert.match(code, /^SW-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+  assert.equal(await deriveActivationCode(env, "buyer@example.com", "order-1"), code);
+  assert.notEqual(await deriveActivationCode(env, "buyer@example.com", "order-2"), code);
+  assert.notEqual(await deriveActivationCode(env, "other@example.com", "order-1"), code);
+  assert.equal(await deriveActivationCode(env, "buyer@example.com", "order-1"), code);
+  assert.equal(normalizeActivationCode(code), code.replace(/-/g, ""));
+
+  await assert.rejects(
+    () => deriveActivationCode({}, "buyer@example.com", "order-1"),
+    /code_secret_not_configured/
+  );
+});
+
+test("buyer email is extracted from custom info, remark, and nested custom fields", () => {
+  assert.equal(extractBuyerEmail({ remark: "购买 Pro，邮箱 Buyer@Example.COM 谢谢" }), "buyer@example.com");
+  assert.equal(extractBuyerEmail({ custom_info: { 邮箱: "user+tag@example.co.uk" } }), "user+tag@example.co.uk");
+  assert.equal(extractBuyerEmail({ custom_order_info: "email: a.b@example.org" }), "a.b@example.org");
+  assert.equal(extractBuyerEmail({ custom_fields: [{ name: "邮箱", value: "nested@example.com" }] }), "nested@example.com");
+  assert.equal(extractBuyerEmail({ remark: "没填邮箱", sku_detail: [{ name: "not-an-email" }] }), null);
+  assert.equal(extractBuyerEmail({}), null);
+});
+
+test("webhook signature verification accepts signed payloads and rejects tampering", async () => {
+  const env = makeEnv();
+  const order = baseOrder();
+  const payload = signWebhook(order);
+  assert.equal(await verifyAfdianWebhookSignature(env, payload), true);
+  const tampered = {
+    ...payload,
+    data: { ...payload.data, order: { ...order, total_amount: "9.00", out_trade_no: "2026122800099999" } },
+  };
+  assert.equal(await verifyAfdianWebhookSignature(env, tampered), false);
+  assert.equal(await verifyAfdianWebhookSignature(env, { data: { order } }), false);
+  const wrongKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
+  assert.equal(await verifyAfdianWebhookSignature(env, signWebhook(order, wrongKey)), false);
+});
+
+test("signed Afdian webhook issues pre-bound code, sends private message, and is idempotent", async () => {
+  const env = makeEnv();
+  const order = baseOrder();
+  const payload = signWebhook(order);
+  const mock = mockAfdianFetch();
+
+  const first = await withGlobalFetch(mock.fetchImpl, () => postWebhook(env, payload));
+  assert.equal(first.status, 200);
+  assert.deepEqual(await first.json(), { ec: 200, em: "" });
+  assert.equal(mock.calls.length, 1);
+  const sendCall = mock.calls[0];
+  assert.equal(sendCall.url, "https://afdian.com/api/open/send-msg");
+  assert.equal(sendCall.body.user_id, AFDIAN_USER_ID);
+  assert.equal(
+    sendCall.body.sign,
+    createHash("md5").update(`${AFDIAN_TOKEN}params${sendCall.body.params}ts${sendCall.body.ts}user_id${AFDIAN_USER_ID}`).digest("hex")
+  );
+  assert.equal(sendCall.params.recipient, "buyer-user-1");
+  const code = await deriveActivationCode(env, "buyer@example.com", order.out_trade_no);
+  assert.match(sendCall.params.content, new RegExp(code.replace(/-/g, "\\-")));
+  assert.match(sendCall.params.content, /2026122800012345/);
+
+  const expectedEmailHash = await emailHash(env, "buyer@example.com");
+  const codeRow = env.AUTH_DB.db.prepare(
+    "SELECT * FROM activation_codes WHERE order_id = ?"
+  ).get(order.out_trade_no);
+  assert.ok(codeRow);
+  assert.equal(codeRow.plan, "pro");
+  assert.equal(codeRow.max_devices, 1);
+  assert.equal(codeRow.email_hash, expectedEmailHash);
+  assert.equal(codeRow.note, `afdian:${order.out_trade_no}`);
+  assert.equal(codeRow.code_hash, createHash("sha256").update(normalizeActivationCode(code)).digest("hex"));
+  assert.ok(codeRow.expires_at > Date.now() + 364 * 86_400_000);
+  const orderRow = env.AUTH_DB.db.prepare("SELECT * FROM afdian_orders WHERE out_trade_no = ?").get(order.out_trade_no);
+  assert.equal(orderRow.status, "fulfilled");
+  assert.ok(orderRow.message_sent_at);
+  // No plaintext email or code is persisted in D1.
+  const rowDump = JSON.stringify({ codeRow, orderRow });
+  assert.ok(!rowDump.includes("buyer@example.com"));
+  assert.ok(!rowDump.includes(code));
+
+  // Replayed webhook (Afdian retries) does not create a second code or send a second message.
+  const replay = await withGlobalFetch(mock.fetchImpl, () => postWebhook(env, payload));
+  assert.equal(replay.status, 200);
+  assert.equal(mock.calls.length, 1);
+  assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM activation_codes").get().n, 1);
+
+  // The emailed/derived code activates only with the bound email.
+  const activate = (body) => worker.fetch(new Request("https://api.example/auth/activate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }), env);
+  const wrong = await activate({ code, email: "someone@example.com", deviceId: "device-wrong-0001" });
+  assert.equal(wrong.status, 403);
+  assert.equal((await wrong.json()).error, "email_mismatch");
+  const ok = await activate({ code, email: " BUYER@example.com ", deviceId: "device-right-0001" });
+  assert.equal(ok.status, 200);
+  assert.equal((await ok.json()).plan, "pro");
+});
+
+test("invalid webhook signature and non-applicable orders have no side effects", async () => {
+  const env = makeEnv();
+  const mock = mockAfdianFetch();
+  const signed = signWebhook(baseOrder());
+  const tampered = { ...signed, data: { ...signed.data, order: { ...signed.data.order, total_amount: "0.00" } } };
+  const bad = await withGlobalFetch(mock.fetchImpl, () => postWebhook(env, tampered));
+  assert.equal(bad.status, 401);
+  assert.equal(mock.calls.length, 0);
+  assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM activation_codes").get().n, 0);
+
+  const unsigned = baseOrder({ out_trade_no: "order-unsigned-1" });
+  const unsignedRes = await withGlobalFetch(mock.fetchImpl, () => postWebhook(env, {
+    ec: 200, em: "ok", data: { type: "order", order: unsigned },
+  }));
+  assert.equal(unsignedRes.status, 401);
+  assert.equal(mock.calls.length, 0);
+
+  // Unpaid order is ignored with ec 200 so Afdian does not keep retrying.
+  const unpaid = baseOrder({ out_trade_no: "order-unpaid-1", status: 0 });
+  const unpaidRes = await withGlobalFetch(mock.fetchImpl, () => postWebhook(env, signWebhook(unpaid)));
+  assert.equal(unpaidRes.status, 200);
+  assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM activation_codes").get().n, 0);
+
+  // Subscription-style product is ignored (only sale products product_type=1 are fulfilled).
+  const subscription = baseOrder({ out_trade_no: "order-plan-1", product_type: 0, plan_id: "plan-1" });
+  const subRes = await withGlobalFetch(mock.fetchImpl, () => postWebhook(env, signWebhook(subscription)));
+  assert.equal(subRes.status, 200);
+  assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM activation_codes").get().n, 0);
+});
+
+test("order without buyer email is flagged for review instead of issuing", async () => {
+  const env = makeEnv();
+  const mock = mockAfdianFetch();
+  const order = baseOrder({ out_trade_no: "order-no-email-1", remark: "", custom_info: "", custom_order_id: "" });
+  const res = await withGlobalFetch(mock.fetchImpl, () => postWebhook(env, signWebhook(order)));
+  assert.equal(res.status, 200);
+  assert.equal(mock.calls.length, 0);
+  const row = env.AUTH_DB.db.prepare("SELECT * FROM afdian_orders WHERE out_trade_no = ?").get(order.out_trade_no);
+  assert.equal(row.status, "needs_review");
+  assert.equal(row.error, "email_missing");
+  assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM activation_codes").get().n, 0);
+});
+
+test("send-msg failure is stored and retried by reconciliation without duplicating the code", async () => {
+  const env = makeEnv();
+  const order = baseOrder({ out_trade_no: "order-retry-1" });
+  const payload = signWebhook(order);
+  const failing = mockAfdianFetch({ sendStatus: "fail" });
+  const first = await withGlobalFetch(failing.fetchImpl, () => postWebhook(env, payload));
+  assert.equal(first.status, 500);
+  let orderRow = env.AUTH_DB.db.prepare("SELECT * FROM afdian_orders WHERE out_trade_no = ?").get(order.out_trade_no);
+  assert.equal(orderRow.status, "send_failed");
+  assert.doesNotMatch(orderRow.error, new RegExp(AFDIAN_TOKEN));
+  assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM activation_codes").get().n, 1);
+
+  const succeeding = mockAfdianFetch({ sendStatus: "ok", orderPages: [[order]] });
+  const result = await reconcileAfdianOrders(env, { fetchImpl: succeeding.fetchImpl });
+  assert.equal(result.processed, 1);
+  assert.equal(result.failed, 0);
+  orderRow = env.AUTH_DB.db.prepare("SELECT * FROM afdian_orders WHERE out_trade_no = ?").get(order.out_trade_no);
+  assert.equal(orderRow.status, "fulfilled");
+  assert.ok(orderRow.message_sent_at);
+  assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM activation_codes").get().n, 1);
+  assert.equal(succeeding.calls.filter((call) => call.url.endsWith("/send-msg")).length, 1);
+});
+
+test("reconciliation fetches missing webhook orders and skips already fulfilled ones", async () => {
+  const db = new D1Mock();
+  const env = makeEnv(db);
+  const missed = baseOrder({ out_trade_no: "order-missed-1", remark: "missed@example.com" });
+  const fulfilled = baseOrder({ out_trade_no: "order-done-1", remark: "done@example.com" });
+  db.exec(
+    `INSERT INTO afdian_orders (out_trade_no, user_id, status, created_at, updated_at, message_sent_at)
+     VALUES (?, ?, 'fulfilled', ?, ?, ?)`,
+    fulfilled.out_trade_no, fulfilled.user_id, Date.now(), Date.now(), Date.now()
+  );
+  const mock = mockAfdianFetch({ orderPages: [[missed, fulfilled]] });
+  const result = await reconcileAfdianOrders(env, { fetchImpl: mock.fetchImpl });
+  assert.equal(result.processed, 1);
+  assert.equal(result.failed, 0);
+  const queryCalls = mock.calls.filter((call) => call.url.endsWith("/query-order"));
+  assert.equal(queryCalls.length, 1);
+  assert.equal(queryCalls[0].params.page, 1);
+  assert.equal(queryCalls[0].params.per_page, 100);
+  assert.equal(queryCalls[0].body.sign, afdianSign(AFDIAN_TOKEN, AFDIAN_USER_ID, queryCalls[0].body.params, queryCalls[0].body.ts));
+  const sendCalls = mock.calls.filter((call) => call.url.endsWith("/send-msg"));
+  assert.equal(sendCalls.length, 1);
+  assert.equal(sendCalls[0].params.recipient, missed.user_id);
+  const row = db.db.prepare("SELECT * FROM afdian_orders WHERE out_trade_no = ?").get(missed.out_trade_no);
+  assert.equal(row.status, "fulfilled");
+  assert.equal(db.db.prepare("SELECT COUNT(*) AS n FROM activation_codes WHERE order_id = ?").get(missed.out_trade_no).n, 1);
+  assert.equal(db.db.prepare("SELECT COUNT(*) AS n FROM activation_codes WHERE order_id = ?").get(fulfilled.out_trade_no).n, 0);
+});
+
+test("reconciliation and webhook no-op gracefully before Afdian secrets are configured", async () => {
+  const db = new D1Mock();
+  const env = makeEnv(db, { AFDIAN_USER_ID: "", AFDIAN_TOKEN: "" });
+  const result = await reconcileAfdianOrders(env);
+  assert.equal(result.skipped, "afdian_not_configured");
+  const health = await worker.fetch(new Request("https://api.example/afdian/health"), env);
+  assert.equal(health.status, 200);
+  const body = await health.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.configured, false);
+});

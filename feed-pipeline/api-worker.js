@@ -16,6 +16,7 @@
 //   wrangler secret put FEED_API_TOKEN -c wrangler.toml
 
 import { handleAuthRequest, verifyAccessToken } from "./auth-service.js";
+import { handleAfdianRequest, reconcileAfdianOrders } from "./afdian-service.js";
 
 const API_VERSIONS = new Set(["v1", "v2"]);
 
@@ -156,6 +157,10 @@ export default {
 
     if (path === "/auth" || path.startsWith("/auth/")) {
       return handleAuthRequest(request, env);
+    }
+
+    if (path === "/afdian" || path.startsWith("/afdian/")) {
+      return handleAfdianRequest(request, env);
     }
 
     if (request.method !== "GET" && request.method !== "HEAD") {
@@ -304,5 +309,12 @@ export default {
       return new Response(null, { status: 200, headers });
     }
     return new Response(obj.body, { status: 200, headers });
+  },
+
+  // Cron reconciliation for Afdian orders (wrangler.toml [triggers] crons). No-op until
+  // AFDIAN_USER_ID / AFDIAN_TOKEN secrets are configured.
+  async scheduled(event, env, _ctx) {
+    const result = await reconcileAfdianOrders(env);
+    console.log("afdian reconcile", JSON.stringify(result));
   },
 };
