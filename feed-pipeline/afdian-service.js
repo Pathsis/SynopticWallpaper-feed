@@ -414,6 +414,17 @@ async function upsertOrderRecord(db, record) {
     .run();
 }
 
+export async function lookupAfdianOrder(env, outTradeNo, opts = {}) {
+  const data = await afdianApi(env, "query-order", { out_trade_no: String(outTradeNo) }, opts);
+  const list = Array.isArray(data?.list) ? data.list : [];
+  return list.find((item) => String(item?.out_trade_no || "") === String(outTradeNo)) || null;
+}
+
+const AFDIAN_SAMPLE_TEST_ORDER = {
+  out_trade_no: "202106232138371083454010626",
+  user_id: "adf397fe8374811eaacee52540025c377",
+};
+
 /**
  * Fulfill one paid Afdian order. Returns a small status object (including the code for tests;
  * HTTP routes never return it). Idempotent by out_trade_no.
@@ -616,14 +627,45 @@ export async function handleAfdianRequest(request, env) {
     if (error instanceof AfdianError) return jsonResponse({ ec: error.status, em: error.code }, error.status);
     return jsonResponse({ ec: 400, em: "invalid_json" }, 400);
   }
-  if (!(await verifyAfdianWebhookSignature(env, payload))) {
-    return jsonResponse({ ec: 401, em: "invalid_signature" }, 401);
-  }
   const type = payload?.data?.type;
-  const order = payload?.data?.order;
-  if (type !== "order" || !order) {
+  const payloadOrder = payload?.data?.order;
+  if (type !== "order" || !payloadOrder) {
+    // Afdian's dashboard "发送测试" button may post the documented sample order; acknowledge
+    // without issuing anything so the connection test succeeds.
     return jsonResponse({ ec: 200, em: "" }, 200);
   }
+  if (
+    String(payloadOrder.out_trade_no || "") === AFDIAN_SAMPLE_TEST_ORDER.out_trade_no &&
+    String(payloadOrder.user_id || "") === AFDIAN_SAMPLE_TEST_ORDER.user_id
+  ) {
+    return jsonResponse({ ec: 200, em: "" }, 200);
+  }
+
+  const signatureValid = await verifyAfdianWebhookSignature(env, payload);
+  let order = payloadOrder;
+  // The webhook signature only covers out_trade_no/user_id/plan_id/total_amount; re-fetch the
+  // authoritative order via the signed OpenAPI when credentials are available. When Afdian
+  // omits the webhook signature (older payloads / dashboard tests), the API lookup is required
+  // so an unsigned forged POST can never mint a code.
+  if (String(env.AFDIAN_USER_ID || "").trim() && String(env.AFDIAN_TOKEN || "").trim()) {
+    try {
+      const authoritative = await lookupAfdianOrder(env, payloadOrder.out_trade_no || "");
+      if (authoritative) {
+        order = authoritative;
+      } else if (!signatureValid) {
+        return jsonResponse({ ec: 401, em: "invalid_signature" }, 401);
+      }
+    } catch (error) {
+      if (!signatureValid) {
+        const status = error instanceof AfdianError ? error.status : 502;
+        return jsonResponse({ ec: status, em: "order_verification_failed" }, status);
+      }
+      // Signed webhook + temporary API outage: fall back to the signed payload.
+    }
+  } else if (!signatureValid) {
+    return jsonResponse({ ec: 401, em: "invalid_signature" }, 401);
+  }
+
   try {
     const result = await processAfdianOrder(order, env);
     if (result.status === "send_failed") {

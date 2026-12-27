@@ -105,11 +105,12 @@ function makeEnv(db = new D1Mock(), overrides = {}) {
   };
 }
 
-function mockAfdianFetch({ sendStatus = "ok", orderPages = [] } = {}) {
+function mockAfdianFetch({ sendStatus = "ok", orderPages = [], lookupOrders = {} } = {}) {
   const calls = [];
   const fetchImpl = async (url, init = {}) => {
     const body = JSON.parse(init.body || "{}");
-    calls.push({ url: String(url), body, params: JSON.parse(body.params || "{}") });
+    const params = JSON.parse(body.params || "{}");
+    calls.push({ url: String(url), body, params });
     if (String(url).endsWith("/send-msg")) {
       if (sendStatus === "fail") {
         return new Response(JSON.stringify({ ec: 500001, em: "send failed" }), {
@@ -121,12 +122,20 @@ function mockAfdianFetch({ sendStatus = "ok", orderPages = [] } = {}) {
       });
     }
     if (String(url).endsWith("/query-order")) {
-      const page = Number(JSON.parse(body.params || "{}").page || 1);
-      const list = orderPages[page - 1] || [];
+      let list;
+      let totalPage = 1;
+      if (params.out_trade_no) {
+        const order = lookupOrders[String(params.out_trade_no)];
+        list = order ? [order] : [];
+      } else {
+        const page = Number(params.page || 1);
+        list = orderPages[page - 1] || [];
+        totalPage = Math.max(1, orderPages.length);
+      }
       return new Response(JSON.stringify({
         ec: 200,
         em: "",
-        data: { list, total_count: list.length, total_page: Math.max(1, orderPages.length) },
+        data: { list, total_count: list.length, total_page: totalPage },
       }), { status: 200, headers: { "Content-Type": "application/json" } });
     }
     return new Response(JSON.stringify({ ec: 404, em: "unexpected endpoint" }), {
@@ -213,13 +222,15 @@ test("signed Afdian webhook issues pre-bound code, sends private message, and is
   const env = makeEnv();
   const order = baseOrder();
   const payload = signWebhook(order);
-  const mock = mockAfdianFetch();
+  const mock = mockAfdianFetch({ lookupOrders: { [order.out_trade_no]: order } });
 
   const first = await withGlobalFetch(mock.fetchImpl, () => postWebhook(env, payload));
   assert.equal(first.status, 200);
   assert.deepEqual(await first.json(), { ec: 200, em: "" });
-  assert.equal(mock.calls.length, 1);
-  const sendCall = mock.calls[0];
+  const sendCalls = mock.calls.filter((call) => call.url.endsWith("/send-msg"));
+  assert.equal(sendCalls.length, 1);
+  assert.ok(mock.calls.some((call) => call.url.endsWith("/query-order") && call.params.out_trade_no === order.out_trade_no));
+  const sendCall = sendCalls[0];
   assert.equal(sendCall.url, "https://afdian.com/api/open/send-msg");
   assert.equal(sendCall.body.user_id, AFDIAN_USER_ID);
   assert.equal(
@@ -253,7 +264,7 @@ test("signed Afdian webhook issues pre-bound code, sends private message, and is
   // Replayed webhook (Afdian retries) does not create a second code or send a second message.
   const replay = await withGlobalFetch(mock.fetchImpl, () => postWebhook(env, payload));
   assert.equal(replay.status, 200);
-  assert.equal(mock.calls.length, 1);
+  assert.equal(mock.calls.filter((call) => call.url.endsWith("/send-msg")).length, 1);
   assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM activation_codes").get().n, 1);
 
   // The emailed/derived code activates only with the bound email.
@@ -277,7 +288,7 @@ test("invalid webhook signature and non-applicable orders have no side effects",
   const tampered = { ...signed, data: { ...signed.data, order: { ...signed.data.order, total_amount: "0.00" } } };
   const bad = await withGlobalFetch(mock.fetchImpl, () => postWebhook(env, tampered));
   assert.equal(bad.status, 401);
-  assert.equal(mock.calls.length, 0);
+  assert.equal(mock.calls.filter((call) => call.url.endsWith("/send-msg")).length, 0);
   assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM activation_codes").get().n, 0);
 
   const unsigned = baseOrder({ out_trade_no: "order-unsigned-1" });
@@ -285,7 +296,7 @@ test("invalid webhook signature and non-applicable orders have no side effects",
     ec: 200, em: "ok", data: { type: "order", order: unsigned },
   }));
   assert.equal(unsignedRes.status, 401);
-  assert.equal(mock.calls.length, 0);
+  assert.equal(mock.calls.filter((call) => call.url.endsWith("/send-msg")).length, 0);
 
   // Unpaid order is ignored with ec 200 so Afdian does not keep retrying.
   const unpaid = baseOrder({ out_trade_no: "order-unpaid-1", status: 0 });
@@ -306,7 +317,7 @@ test("order without buyer email is flagged for review instead of issuing", async
   const order = baseOrder({ out_trade_no: "order-no-email-1", remark: "", custom_info: "", custom_order_id: "" });
   const res = await withGlobalFetch(mock.fetchImpl, () => postWebhook(env, signWebhook(order)));
   assert.equal(res.status, 200);
-  assert.equal(mock.calls.length, 0);
+  assert.equal(mock.calls.filter((call) => call.url.endsWith("/send-msg")).length, 0);
   const row = env.AUTH_DB.db.prepare("SELECT * FROM afdian_orders WHERE out_trade_no = ?").get(order.out_trade_no);
   assert.equal(row.status, "needs_review");
   assert.equal(row.error, "email_missing");
@@ -362,6 +373,67 @@ test("reconciliation fetches missing webhook orders and skips already fulfilled 
   assert.equal(row.status, "fulfilled");
   assert.equal(db.db.prepare("SELECT COUNT(*) AS n FROM activation_codes WHERE order_id = ?").get(missed.out_trade_no).n, 1);
   assert.equal(db.db.prepare("SELECT COUNT(*) AS n FROM activation_codes WHERE order_id = ?").get(fulfilled.out_trade_no).n, 0);
+});
+
+test("unsigned webhook is verified through the authoritative query-order API before issuing", async () => {
+  const env = makeEnv();
+  const order = baseOrder({
+    out_trade_no: "order-unsigned-real-1",
+    remark: "canonical@example.com",
+  });
+  const forgedPayloadOrder = {
+    ...order,
+    remark: "attacker@example.com",
+  };
+  const mock = mockAfdianFetch({ lookupOrders: { [order.out_trade_no]: order } });
+  const res = await withGlobalFetch(mock.fetchImpl, () => postWebhook(env, {
+    ec: 200, em: "ok", data: { type: "order", order: forgedPayloadOrder },
+  }));
+  assert.equal(res.status, 200);
+  const code = await deriveActivationCode(env, "canonical@example.com", order.out_trade_no);
+  const sendCall = mock.calls.find((call) => call.url.endsWith("/send-msg"));
+  assert.ok(sendCall);
+  assert.match(sendCall.params.content, new RegExp(code.replace(/-/g, "\\-")));
+  const row = env.AUTH_DB.db.prepare("SELECT * FROM activation_codes WHERE order_id = ?").get(order.out_trade_no);
+  assert.ok(row);
+  assert.equal(row.email_hash, await emailHash(env, "canonical@example.com"));
+  assert.notEqual(row.email_hash, await emailHash(env, "attacker@example.com"));
+});
+
+test("signed webhook tampering of remark is overridden by API order when available", async () => {
+  const env = makeEnv();
+  const order = baseOrder({ out_trade_no: "order-canonical-1", remark: "real@example.com" });
+  const payload = signWebhook(order);
+  payload.data.order = { ...payload.data.order, remark: "attacker@example.com" };
+  // The signature covers only out_trade_no/user_id/plan_id/total_amount, so remark tampering
+  // still verifies; the API lookup supplies the canonical order fields.
+  const mock = mockAfdianFetch({ lookupOrders: { [order.out_trade_no]: order } });
+  const res = await withGlobalFetch(mock.fetchImpl, () => postWebhook(env, payload));
+  assert.equal(res.status, 200);
+  const row = env.AUTH_DB.db.prepare("SELECT * FROM activation_codes WHERE order_id = ?").get(order.out_trade_no);
+  assert.equal(row.email_hash, await emailHash(env, "real@example.com"));
+});
+
+test("Afdian dashboard test payload is acknowledged without issuing a code", async () => {
+  const env = makeEnv();
+  const mock = mockAfdianFetch({ lookupOrders: {} });
+  const testsample = {
+    out_trade_no: "202106232138371083454010626",
+    user_id: "adf397fe8374811eaacee52540025c377",
+    plan_id: "a45353328af911eb973052540025c377",
+    total_amount: "5.00",
+    status: 2,
+    remark: "",
+    product_type: 0,
+  };
+  const res = await withGlobalFetch(mock.fetchImpl, () => postWebhook(env, {
+    ec: 200, em: "ok", data: { type: "order", order: testsample },
+  }));
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ec: 200, em: "" });
+  assert.equal(mock.calls.length, 0);
+  assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM activation_codes").get().n, 0);
+  assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM afdian_orders").get().n, 0);
 });
 
 test("reconciliation and webhook no-op gracefully before Afdian secrets are configured", async () => {
