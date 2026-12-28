@@ -401,8 +401,7 @@ def merge_manifest_for_upload(
         merged = copy.deepcopy(remote_manifest)
         merged_layers = copy.deepcopy(remote_manifest.get("layers") or {})
         local_layers = local_manifest.get("layers") or {}
-        keys = layer_keys if layer_keys else set(local_layers.keys())
-        for key in keys:
+        for key in layer_keys:
             if key in local_layers:
                 merged_layers[key] = copy.deepcopy(local_layers[key])
             else:
@@ -2837,10 +2836,10 @@ def main() -> int:
             region_changed = bool(region_pending_keys[region])
             shard_changed = region_changed or (region not in region_published and not region_existed[region])
             if shard_changed:
-                layer_keys = (
-                    sorted(layers.keys()) if region not in region_published
-                    else sorted(region_pending_keys[region])
-                )
+                # Only what this run has changed: the radar and the model workflow run side by side, and naming
+                # every layer read at the start would put the other one's older state back over its new one.
+                # (A shard that is not there yet is written whole, see merge_manifest_for_upload.)
+                layer_keys = sorted(region_pending_keys[region])
                 region_manifest["schemaVersion"] = 2
                 region_manifest["region"] = region
                 region_manifest["label"] = REGIONS[region]["label"]

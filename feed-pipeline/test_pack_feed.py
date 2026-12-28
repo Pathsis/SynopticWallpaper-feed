@@ -562,6 +562,35 @@ class MainIncrementalUploadTest(unittest.TestCase):
         self.assertTrue(any(p.endswith("regions/east-asia/manifest.json") for p in first_call))
         self.assertTrue(any(p.endswith("manifest.json") for p in first_call))
 
+    def test_what_the_other_workflow_published_meanwhile_is_kept(self):
+        """The radar run read the manifests before the models run published a new GFS, and publishes after it."""
+        def manifest(gfs, radar):
+            return {"schemaVersion": 2, "defaultRegion": "east-asia", "region": "east-asia", "regions": {},
+                    "layers": {"gfs": {"version": gfs, "frames": []}, "radar": {"version": radar, "frames": []}}}
+
+        bucket = {"manifest.json": manifest("NEW", "r1"), "regions/east-asia/manifest.json": manifest("NEW", "r1")}
+
+        def fake_radar(now, existing, out_dir, force, region):
+            self.assertEqual("r1", existing["version"])
+            return {"version": "r2", "frames": []}, [], True
+
+        def fake_upload(out_dir, files, manifest_plan=None):
+            for f in files:
+                key = Path(f).resolve().relative_to(out_dir.resolve()).as_posix()
+                if key in (manifest_plan or {}):
+                    bucket[key] = pf.merge_manifest_for_upload(json.loads(Path(f).read_text()), bucket[key], manifest_plan[key])
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(sys, "argv", ["pack_feed.py", "--layers", "radar", "--regions", "east-asia",
+                                             "--out-dir", str(Path(tmp) / "dist"), "--upload"]), \
+             mock.patch.object(pf, "load_existing_manifest", return_value=(manifest("OLD", "r1"), True)), \
+             mock.patch.object(pf, "load_existing_region_manifest", return_value=(manifest("OLD", "r1"), True)), \
+             mock.patch.object(pf, "pack_radar_layer", side_effect=fake_radar), \
+             mock.patch.object(pf, "upload_to_r2", side_effect=fake_upload):
+            self.assertEqual(0, pf.main())
+        for key, m in bucket.items():
+            self.assertEqual({"gfs": "NEW", "radar": "r2"}, {k: v["version"] for k, v in m["layers"].items()}, key)
+
 
 if __name__ == "__main__":
     unittest.main()

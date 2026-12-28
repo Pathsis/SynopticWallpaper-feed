@@ -424,6 +424,19 @@ async function refresh(request, env, nowMs = Date.now()) {
   return jsonResponse(tokens, 200);
 }
 
+/** How long a used refresh token is kept: long enough to look into a complaint. */
+const SPENT_TOKEN_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Every half hour of use leaves a spent refresh token behind; those and the expired ones are of no use to anyone. */
+export async function deleteSpentTokens(env, nowMs = Date.now()) {
+  if (!env.AUTH_DB) return { skipped: "auth_not_configured" };
+  const result = await env.AUTH_DB
+    .prepare("DELETE FROM refresh_tokens WHERE (revoked_at IS NOT NULL AND revoked_at < ?) OR expires_at < ?")
+    .bind(nowMs - SPENT_TOKEN_KEEP_MS, nowMs - SPENT_TOKEN_KEEP_MS)
+    .run();
+  return { deleted: Number(result?.meta?.changes ?? 0) };
+}
+
 export async function handleAuthRequest(request, env) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";

@@ -15,7 +15,7 @@
 //   wrangler deploy -c wrangler.toml
 //   wrangler secret put FEED_API_TOKEN -c wrangler.toml
 
-import { handleAuthRequest, verifyAccessToken } from "./auth-service.js";
+import { deleteSpentTokens, handleAuthRequest, verifyAccessToken } from "./auth-service.js";
 import { handleAfdianRequest, reconcileAfdianOrders } from "./afdian-service.js";
 import { handleDownloadRequest } from "./download-service.js";
 
@@ -324,6 +324,15 @@ export default {
   // Cron reconciliation for Afdian orders (wrangler.toml [triggers] crons). No-op until
   // AFDIAN_USER_ID / AFDIAN_TOKEN secrets are configured.
   async scheduled(event, env, _ctx) {
+    // Once a day, in the ten minutes after 03:00 UTC; before the orders, whose service may be down
+    const at = new Date(event?.scheduledTime || Date.now());
+    if (at.getUTCHours() === 3 && at.getUTCMinutes() < 10) {
+      try {
+        console.log("spent refresh tokens", JSON.stringify(await deleteSpentTokens(env, at.getTime())));
+      } catch (error) {
+        console.error("deleting spent refresh tokens failed", error?.message || error);
+      }
+    }
     const result = await reconcileAfdianOrders(env);
     console.log("afdian reconcile", JSON.stringify(result));
   },

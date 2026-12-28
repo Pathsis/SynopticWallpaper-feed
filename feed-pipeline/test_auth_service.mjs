@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import {
+  deleteSpentTokens,
   handleAuthRequest,
   normalizeActivationCode,
   signAccessToken,
@@ -427,4 +428,26 @@ test("allowRebind:true lets an evicted old device return after the 24h cooldown 
   assert.equal(bRefresh.status, 401);
   const row = env.AUTH_DB.db.prepare("SELECT rebind_count FROM activation_codes WHERE id = ?").get("code_test_1");
   assert.equal(row.rebind_count, 2);
+});
+
+test("used refresh tokens are deleted after a week, once a day; live ones stay", async () => {
+  const db = new D1Mock();
+  const env = { AUTH_DB: db, AUTH_JWT_SECRET: JWT_SECRET };
+  addCode(db);
+  db.exec("INSERT INTO devices (id, code_id, device_hash, bound_at) VALUES ('d1', 'code_test_1', 'h', 0)");
+  const now = Date.UTC(2026, 11, 28, 3, 0);
+  const day = 86_400_000;
+  const add = (hash, expires, revoked) => db.exec(
+    "INSERT INTO refresh_tokens (token_hash, device_id, created_at, expires_at, revoked_at) VALUES (?, 'd1', 0, ?, ?)", hash, expires, revoked
+  );
+  const left = () => db.db.prepare("SELECT token_hash FROM refresh_tokens ORDER BY token_hash").all().map((r) => r.token_hash);
+  add("live", now + 100 * day, null);
+  add("spent-long-ago", now + 100 * day, now - 8 * day);
+  add("spent-lately", now + 100 * day, now - 6 * day);
+  add("expired-long-ago", now - 8 * day, null);
+  await worker.scheduled({ scheduledTime: now + 12 * 3_600_000 }, env, {});
+  assert.equal(left().length, 4);
+  await worker.scheduled({ scheduledTime: now }, env, {});
+  assert.deepEqual(left(), ["live", "spent-lately"]);
+  assert.deepEqual(await deleteSpentTokens({}, now), { skipped: "auth_not_configured" });
 });

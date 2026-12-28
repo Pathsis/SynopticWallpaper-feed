@@ -465,6 +465,8 @@ export async function processAfdianOrder(order, env, opts = {}) {
     return { status: "ignored", reason: "not_product" };
   }
   if (!matchesAllowlist(env, order)) {
+    // Another product of the shop, or a list that is out of date: the log tells which
+    console.log("afdian order for another product", outTradeNo, baseRecord.plan_id || "", baseRecord.sku_id || "");
     return { status: "ignored", reason: "not_allowed" };
   }
 
