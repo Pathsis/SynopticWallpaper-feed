@@ -204,7 +204,7 @@ The packer code lives in [`feed-pipeline/`](feed-pipeline/README.md).
   value). The cron Worker retries only network errors/429/5xx with a 15 s timeout and raises
   failures for monitoring. All Workers set `workers_dev = false`; only custom domains (or the
   cron trigger) are exposed.
-- **R2 lifecycle rule:** `expire-feed-assets-3d` deletes all bucket objects older than **3 days**
+- **R2 lifecycle rules:** per-prefix rules `expire-gfs-3d`, `expire-ecmwf-3d`, `expire-hrrr-3d`, `expire-radar-3d`, `expire-typhoons-3d` delete objects older than **3 days** only under those five asset prefixes; `pro-assets/3d/` Pro terrain assets and manifests are never expired.
   (and keeps `Default Multipart Abort Rule`). Current manifests/assets are refreshed much faster
   than 3 days, and the typhoon asset gets a new UTC-dated path every day, so this bounds storage
   without letting an unchanged manifest target expire.

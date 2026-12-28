@@ -132,7 +132,7 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
   the cron Worker retries only network/429/5xx errors with a 15 s timeout and throws on failure.
   The Worker secret binding `GITHUB_TOKEN` should be a fine-grained token limited to
   `Pathsis/SynopticWallpaper-feed` with Actions read/write (never commit the value).
-- **R2 lifecycle rule:** `expire-feed-assets-3d` deletes all bucket objects older than **3 days**
+- **R2 lifecycle rules:** per-prefix rules `expire-gfs-3d`, `expire-ecmwf-3d`, `expire-hrrr-3d`, `expire-radar-3d`, `expire-typhoons-3d` delete objects older than **3 days** only under those five asset prefixes; `pro-assets/3d/` Pro terrain assets and manifests are never expired.
   (and keeps `Default Multipart Abort Rule`). Current manifests/assets are refreshed much faster
   than 3 days, and the typhoon asset rotates to a new UTC-dated path daily, so this bounds storage
   while preserving cached-manifest grace periods.
