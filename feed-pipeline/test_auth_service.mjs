@@ -451,3 +451,54 @@ test("used refresh tokens are deleted after a week, once a day; live ones stay",
   assert.deepEqual(left(), ["live", "spent-lately"]);
   assert.deepEqual(await deleteSpentTokens({}, now), { skipped: "auth_not_configured" });
 });
+
+test("a device gets one trial: three days from when the terrain is there, no matter how often it asks", async (t) => {
+  const db = new D1Mock();
+  const env = { AUTH_DB: db, AUTH_JWT_SECRET: JWT_SECRET };
+  const day = 86_400_000;
+  const start = Date.UTC(2026, 11, 29);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const post = async (path, body) => {
+    const res = await handleAuthRequest(new Request(`https://api.example/auth/${path}`, { method: "POST", body: JSON.stringify(body) }), env);
+    return { status: res.status, ...(await res.json()) };
+  };
+  const deviceId = "aid_0123456789abcdef";
+  const first = await post("trial", { deviceId, deviceName: "Phone" });
+  assert.equal(first.status, 200);
+  assert.deepEqual([first.trial, first.trialBegun, first.plan, first.licenseExpiresAt], [true, false, "pro", start + 10 * day]);
+  assert.equal((await verifyAccessToken(first.accessToken, JWT_SECRET)).plan, "pro");
+
+  // The terrain took two days; asking to begin again, or after a new installation, adds nothing
+  t.mock.timers.setTime(start + 2 * day);
+  const begun = await post("trial", { deviceId, begin: true });
+  assert.deepEqual([begun.trialBegun, begun.licenseExpiresAt], [true, start + 5 * day]);
+  t.mock.timers.setTime(start + 4 * day);
+  for (const body of [{ deviceId, begin: true }, { deviceId }]) {
+    const again = await post("trial", body);
+    assert.deepEqual([again.trialBegun, again.licenseExpiresAt], [true, start + 5 * day]);
+  }
+  const refreshed = await post("refresh", { deviceId, refreshToken: begun.refreshToken });
+  assert.deepEqual([refreshed.status, refreshed.licenseExpiresAt], [200, start + 5 * day]);
+
+  t.mock.timers.setTime(start + 5 * day);
+  for (const body of [{ deviceId }, { deviceId, begin: true }]) {
+    const over = await post("trial", body);
+    assert.deepEqual([over.status, over.error], [403, "trial_used"]);
+  }
+  assert.equal((await post("refresh", { deviceId, refreshToken: refreshed.refreshToken })).status, 401);
+
+  // Begun late, it ends when the waiting would have anyway; never begun, too
+  const late = "aid_late_device";
+  await post("trial", { deviceId: late });
+  t.mock.timers.setTime(start + 14 * day);
+  assert.equal((await post("trial", { deviceId: late, begin: true })).licenseExpiresAt, start + 15 * day);
+
+  // A purchase on the same device is a license of its own, and the trial can be redeemed by no code
+  addCode(db);
+  const bought = await post("activate", { deviceId, email: EMAIL, code: CODE });
+  assert.deepEqual([bought.status, bought.licenseExpiresAt, bought.trial], [200, null, undefined]);
+  const id = db.db.prepare("SELECT code_hash FROM activation_codes WHERE note = 'trial' LIMIT 1").get().code_hash;
+  assert.equal((await post("activate", { deviceId, email: EMAIL, code: id })).status, 400);
+  assert.equal((await post("trial", { deviceId: "x" })).error, "invalid_device");
+  assert.equal((await handleAuthRequest(new Request("https://api.example/auth/trial"), env)).status, 405);
+});

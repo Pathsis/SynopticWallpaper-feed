@@ -4,6 +4,7 @@
 //   GET  /auth/health
 //   POST /auth/activate   { code, deviceId, deviceName? } -> access + refresh tokens
 //   POST /auth/refresh    { refreshToken, deviceId }       -> rotated access + refresh tokens
+//   POST /auth/trial      { deviceId, deviceName?, begin? } -> tokens of the one free Pro trial of a device
 //
 // License codes are stored hashed in D1 (`auth-schema.sql`), bound to a limited number of
 // devices, and exchanged for short-lived HS256 access JWTs. The feed Worker verifies the same
@@ -342,6 +343,44 @@ async function activate(request, env, nowMs = Date.now()) {
   return jsonResponse(tokens, 200);
 }
 
+const DAY_MS = 86_400_000;
+/** What a trial lasts once the terrain is there, and how long it waits for that at most. */
+const TRIAL_DAYS = 3;
+const TRIAL_WAIT_DAYS = 7;
+
+/**
+ * One free Pro trial per device: a license like any other, that no code can redeem. Its days are counted from
+ * the first `begin`, which the app sends when the 3D terrain has arrived; without it, it ends after the days
+ * of waiting and those of the trial. Asking again (the app was installed anew) goes on with the same trial.
+ */
+async function trial(request, env, nowMs = Date.now()) {
+  const db = requireConfig(env);
+  const body = await readJsonBody(request);
+  const deviceId = String(body.deviceId || "").trim();
+  const deviceName = String(body.deviceName || "").trim().slice(0, 80);
+  if (!DEVICE_ID_RE.test(deviceId)) throw new HttpError(400, "invalid_device");
+  const deviceHash = await sha256Hex(deviceId);
+  const codeId = `trial_${deviceHash}`;
+  const trialDeviceId = `dev_${codeId}`;
+  await db.prepare(
+    `INSERT OR IGNORE INTO activation_codes (id, code_hash, plan, max_devices, expires_at, license_days, note, created_at)
+     VALUES (?, ?, 'pro', 1, ?, ?, 'trial', ?)`
+  ).bind(codeId, `trial:${deviceHash}`, nowMs + (TRIAL_WAIT_DAYS + TRIAL_DAYS) * DAY_MS, TRIAL_DAYS, nowMs).run();
+  await db.prepare(
+    "INSERT OR IGNORE INTO devices (id, code_id, device_hash, device_name, bound_at, last_seen_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, NULL)"
+  ).bind(trialDeviceId, codeId, deviceHash, deviceName, nowMs, nowMs).run();
+  if (body.begin === true) {
+    // Never later than it was: asking again gives no more days
+    await db.prepare("UPDATE activation_codes SET expires_at = MIN(expires_at, ?) WHERE id = ? AND expires_at > ?")
+      .bind(nowMs + TRIAL_DAYS * DAY_MS, codeId, nowMs).run();
+  }
+  const row = await db.prepare("SELECT id, plan, expires_at, revoked_at, created_at FROM activation_codes WHERE id = ?").bind(codeId).first();
+  if (!row || row.revoked_at != null || row.expires_at <= nowMs) throw new HttpError(403, "trial_used");
+  const tokens = await issueTokens(env, db, row, trialDeviceId, deviceHash, nowMs);
+  const begun = row.expires_at < row.created_at + (TRIAL_WAIT_DAYS + TRIAL_DAYS) * DAY_MS;
+  return jsonResponse({ ...tokens, trial: true, trialBegun: begun }, 200);
+}
+
 async function guest(request, env, nowMs = Date.now()) {
   const secret = requireJwtSecret(env);
   const body = await readJsonBody(request);
@@ -448,12 +487,13 @@ export async function handleAuthRequest(request, env) {
     return jsonResponse({ ok: true, service: "synoptic-auth" });
   }
 
-  if (path === "/auth/activate" || path === "/auth/refresh" || path === "/auth/guest") {
+  if (path === "/auth/activate" || path === "/auth/refresh" || path === "/auth/guest" || path === "/auth/trial") {
     if (request.method !== "POST") {
       return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "POST" });
     }
     try {
       if (path === "/auth/guest") return await guest(request, env);
+      if (path === "/auth/trial") return await trial(request, env);
       return path === "/auth/activate"
         ? await activate(request, env)
         : await refresh(request, env);
