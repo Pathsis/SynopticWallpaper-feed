@@ -65,3 +65,11 @@ CREATE TABLE IF NOT EXISTS afdian_orders (
 
 CREATE INDEX IF NOT EXISTS idx_afdian_orders_status
   ON afdian_orders(status);
+
+-- Trials started by a network on a day, for the limit; rows are deleted after two days.
+CREATE TABLE IF NOT EXISTS trial_claims (
+  day INTEGER NOT NULL,
+  net_hash TEXT NOT NULL,
+  claims INTEGER NOT NULL,
+  PRIMARY KEY (day, net_hash)
+);

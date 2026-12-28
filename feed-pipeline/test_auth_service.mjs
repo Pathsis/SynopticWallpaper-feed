@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   deleteSpentTokens,
   handleAuthRequest,
+  networkOf,
   normalizeActivationCode,
   signAccessToken,
   verifyAccessToken,
@@ -501,4 +502,31 @@ test("a device gets one trial: three days from when the terrain is there, no mat
   assert.equal((await post("activate", { deviceId, email: EMAIL, code: id })).status, 400);
   assert.equal((await post("trial", { deviceId: "x" })).error, "invalid_device");
   assert.equal((await handleAuthRequest(new Request("https://api.example/auth/trial"), env)).status, 405);
+});
+
+test("a network starts twenty trials a day; those it has go on, and others are not touched", async (t) => {
+  assert.deepEqual(
+    ["203.0.113.7", "2001:0db8:1:2:3:4:5:6", "2001:db8:1:2::9", "2001:db8::1", "::1", "", null].map(networkOf),
+    ["203.0.113.7", "2001:db8:1:2", "2001:db8:1:2", "2001:db8:0:0", "0:0:0:0", "", ""]
+  );
+  const db = new D1Mock();
+  const env = { AUTH_DB: db, AUTH_JWT_SECRET: JWT_SECRET };
+  const start = Date.UTC(2026, 11, 29);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const ask = async (n, ip = "203.0.113.7") => (await handleAuthRequest(new Request("https://api.example/auth/trial", {
+    method: "POST", headers: { "CF-Connecting-IP": ip }, body: JSON.stringify({ deviceId: `device-${n}` }),
+  }), env)).status;
+  for (let n = 1; n <= 20; n++) assert.equal(await ask(n), 200);
+  assert.equal(await ask(21), 429);
+  assert.equal(db.db.prepare("SELECT COUNT(*) AS n FROM activation_codes").get().n, 20);
+  assert.equal(await ask(3), 200);
+  assert.equal(await ask(21, "203.0.113.8"), 200);
+  assert.ok(!JSON.stringify(db.db.prepare("SELECT * FROM trial_claims").all()).includes("203.0"));
+  t.mock.timers.setTime(start + 86_400_000);
+  assert.equal(await ask(22), 200);
+  await deleteSpentTokens(env, start + 2 * 86_400_000);
+  assert.equal(db.db.prepare("SELECT COUNT(*) AS n FROM trial_claims").get().n, 1);
+  // Without the table (the migration is still to come) trials start all the same
+  db.exec("DROP TABLE trial_claims");
+  assert.equal(await ask(23), 200);
 });

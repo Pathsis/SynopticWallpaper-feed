@@ -347,6 +347,37 @@ const DAY_MS = 86_400_000;
 /** What a trial lasts once the terrain is there, and how long it waits for that at most. */
 const TRIAL_DAYS = 3;
 const TRIAL_WAIT_DAYS = 7;
+/** New trials from one network a day: many phones share the address of a mobile network, a script asks for more. */
+const TRIALS_PER_NETWORK = 20;
+
+/** The network a request comes from: an IPv4 address, or the /64 that one IPv6 customer has. */
+export function networkOf(address) {
+  const ip = String(address || "").trim().toLowerCase();
+  if (!ip.includes(":")) return ip;
+  const [head, tail] = ip.split("::");
+  const left = head ? head.split(":") : [];
+  const right = tail ? tail.split(":") : [];
+  const groups = tail === undefined ? left : [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill("0"), ...right];
+  return groups.slice(0, 4).map((group) => group.replace(/^0+(?=.)/, "")).join(":");
+}
+
+/** Counts a new trial for its network. The address itself is not kept, only a keyed hash that changes every day. */
+async function countTrial(request, env, db, nowMs) {
+  const day = Math.floor(nowMs / DAY_MS);
+  let row;
+  try {
+    const netHash = await hmacHex(env.AUTH_JWT_SECRET, `trial-net:v1:${day}:${networkOf(request.headers.get("CF-Connecting-IP"))}`);
+    row = await db.prepare(
+      `INSERT INTO trial_claims (day, net_hash, claims) VALUES (?, ?, 1)
+       ON CONFLICT (day, net_hash) DO UPDATE SET claims = claims + 1 RETURNING claims`
+    ).bind(day, netHash).first();
+  } catch (error) {
+    // The limit is not worth a trial that cannot be started
+    console.error("counting trials failed", error?.message || error);
+    return;
+  }
+  if (Number(row?.claims) > TRIALS_PER_NETWORK) throw new HttpError(429, "trial_limit");
+}
 
 /**
  * One free Pro trial per device: a license like any other, that no code can redeem. Its days are counted from
@@ -362,6 +393,8 @@ async function trial(request, env, nowMs = Date.now()) {
   const deviceHash = await sha256Hex(deviceId);
   const codeId = `trial_${deviceHash}`;
   const trialDeviceId = `dev_${codeId}`;
+  const known = await db.prepare("SELECT 1 AS known FROM activation_codes WHERE id = ?").bind(codeId).first();
+  if (!known) await countTrial(request, env, db, nowMs);
   await db.prepare(
     `INSERT OR IGNORE INTO activation_codes (id, code_hash, plan, max_devices, expires_at, license_days, note, created_at)
      VALUES (?, ?, 'pro', 1, ?, ?, 'trial', ?)`
@@ -473,6 +506,7 @@ export async function deleteSpentTokens(env, nowMs = Date.now()) {
     .prepare("DELETE FROM refresh_tokens WHERE (revoked_at IS NOT NULL AND revoked_at < ?) OR expires_at < ?")
     .bind(nowMs - SPENT_TOKEN_KEEP_MS, nowMs - SPENT_TOKEN_KEEP_MS)
     .run();
+  await env.AUTH_DB.prepare("DELETE FROM trial_claims WHERE day < ?").bind(Math.floor(nowMs / DAY_MS) - 1).run();
   return { deleted: Number(result?.meta?.changes ?? 0) };
 }
 
