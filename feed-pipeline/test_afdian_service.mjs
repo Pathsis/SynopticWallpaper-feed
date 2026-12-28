@@ -676,3 +676,24 @@ test("reconciliation and webhook no-op gracefully before Afdian secrets are conf
   assert.equal(body.ok, true);
   assert.equal(body.configured, false);
 });
+
+test("only the product on the list of wrangler.toml gets a code", async () => {
+  const config = readFileSync(new URL("./wrangler.toml", import.meta.url), "utf8");
+  const [plan, sku] = ["PLAN", "SKU"].map((kind) => new RegExp(`^AFDIAN_ALLOWED_${kind}_IDS = "([0-9a-f]{32})"$`, "m").exec(config)?.[1]);
+  assert.ok(plan && sku);
+  const env = { ...makeEnv(), AFDIAN_ALLOWED_PLAN_IDS: plan, AFDIAN_ALLOWED_SKU_IDS: sku };
+  const codes = () => env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM activation_codes").get().n;
+  const buy = async (out_trade_no, plan_id, sku_id) => {
+    const order = baseOrder({ out_trade_no, plan_id, sku_detail: sku_id ? [{ sku_id, count: 1 }] : [] });
+    const mock = mockAfdianFetch({ lookupOrders: { [out_trade_no]: order } });
+    const res = await withGlobalFetch(mock.fetchImpl, () => postWebhook(env, signWebhook(order)));
+    assert.equal(res.status, 200);
+  };
+  await buy("order-other", "00000000000000000000000000000000", "11111111111111111111111111111111");
+  await buy("order-tip", "");
+  assert.equal(codes(), 0);
+  await buy("order-pro", plan, sku);
+  await buy("order-pro-product-only", plan);
+  await buy("order-pro-variant-only", "", sku);
+  assert.equal(codes(), 3);
+});

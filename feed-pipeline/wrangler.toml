@@ -22,5 +22,12 @@ binding = "AUTH_DB"
 database_name = "synoptic-auth"
 database_id = "5d2bfffb-a82e-45c1-ae0f-28b6daa1b01f"
 
+[vars]
+# The one product that a code is sent for: https://ifdian.net/item/<id>. A paid order for anything else is logged and
+# gets none; add the ids of a new product or variant here (comma-separated) before it goes on sale. One of the two is enough:
+# not every order may name the product itself.
+AFDIAN_ALLOWED_PLAN_IDS = "e1256124021e11f2a88152540083324c"
+AFDIAN_ALLOWED_SKU_IDS = "e128cfa8021e11f284d752540083324c"
+
 [triggers]
 crons = ["*/10 * * * *"]

@@ -49,7 +49,7 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
 - 付费素材按对象键保护：`pro-assets/` 下的内容无论从哪个地址（`/v1`、`/v2`、`/free`、`/pro`）请求，都只给 `plan=pro` 的 JWT。
 - 爱发电商品配置：售卖商品（`product_type=1`，最低 ¥1）；开启“自定义信息收集”加必填“邮箱”字段，并提示买家下单时在留言/自定义信息填激活邮箱；**不要启用自动随机回复**。Webhook URL 配到 `https://api.synoptic.pathos.page/afdian/webhook`。
 - 授权期限：爱发电订单**激活后长期有效（永久）**：发码时 `expires_at=NULL`、`license_days=NULL`，只写 `redeem_by = now + AFDIAN_REDEEM_DAYS（默认 14 天）`；未在发码起 14 天内首次激活的码返回 `invalid_code`，已激活的同一邮箱+码之后仍可换绑/重新激活。手动 `auth-codes.py --days N` 仍是发码起算的定期授权，`--license-days 14` 为可选的激活起算模式。
-- 可选环境变量：`AFDIAN_REDEEM_DAYS`（默认 `14`，首次激活期限；`0` 表示不限期）、`AFDIAN_ALLOWED_SKU_IDS` / `AFDIAN_ALLOWED_PLAN_IDS`（逗号分隔，仅这些商品/方案发码）、`AFDIAN_RECONCILE_PAGES`（默认 2）、`AFDIAN_RECONCILE_LIMIT`（默认 20）、`DOWNLOAD_BASE_URL`（默认 `https://api.synoptic.pathos.page`）、`DOWNLOAD_SECRET`（未设置时回退 `AUTH_CODE_SECRET`/`AUTH_JWT_SECRET`，设置了请保持稳定，否则旧下载链接失效）。
+- 可选环境变量：`AFDIAN_REDEEM_DAYS`（默认 `14`，首次激活期限；`0` 表示不限期）、`AFDIAN_ALLOWED_SKU_IDS` / `AFDIAN_ALLOWED_PLAN_IDS`（逗号分隔，在 `wrangler.toml` 的 `[vars]` 中；订单的商品编号或型号编号对上任意一个即发码，其他商品的订单只记日志。新增商品或型号要先加进来再上架）、`AFDIAN_RECONCILE_PAGES`（默认 2）、`AFDIAN_RECONCILE_LIMIT`（默认 20）、`DOWNLOAD_BASE_URL`（默认 `https://api.synoptic.pathos.page`）、`DOWNLOAD_SECRET`（未设置时回退 `AUTH_CODE_SECRET`/`AUTH_JWT_SECRET`，设置了请保持稳定，否则旧下载链接失效）。
 - 直接分发 APK 托管与上传（新版本覆盖同一 key）：
   ```sh
   wrangler r2 bucket create synoptic-downloads   # 仅首次

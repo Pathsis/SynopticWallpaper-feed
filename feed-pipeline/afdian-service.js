@@ -360,15 +360,14 @@ function firstSkuId(order) {
   return first && first.sku_id ? String(first.sku_id) : null;
 }
 
+/** Whether the order is for a product that comes with a code: known by the product or by its variant, as not every order names both. */
 function matchesAllowlist(env, order) {
-  const allowedPlans = String(env.AFDIAN_ALLOWED_PLAN_IDS || "").split(",").map((v) => v.trim()).filter(Boolean);
-  const allowedSkus = String(env.AFDIAN_ALLOWED_SKU_IDS || "").split(",").map((v) => v.trim()).filter(Boolean);
-  if (allowedPlans.length && !allowedPlans.includes(String(order.plan_id || ""))) return false;
-  if (allowedSkus.length) {
-    const skuIds = (Array.isArray(order.sku_detail) ? order.sku_detail : []).map((item) => String(item?.sku_id || ""));
-    if (!skuIds.some((id) => allowedSkus.includes(id))) return false;
-  }
-  return true;
+  const ids = (list) => String(list || "").split(",").map((v) => v.trim()).filter(Boolean);
+  const plans = ids(env.AFDIAN_ALLOWED_PLAN_IDS);
+  const skus = ids(env.AFDIAN_ALLOWED_SKU_IDS);
+  if (!plans.length && !skus.length) return true;
+  if (plans.includes(String(order.plan_id || ""))) return true;
+  return (Array.isArray(order.sku_detail) ? order.sku_detail : []).some((item) => skus.includes(String(item?.sku_id || "")));
 }
 
 function formatAfdianMessage(code, order, redeemDays, downloadUrl, hasEmail = true) {
