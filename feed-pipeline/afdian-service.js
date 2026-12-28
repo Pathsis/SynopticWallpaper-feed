@@ -7,7 +7,7 @@
 // Flow: paid order webhook (RSA-SHA256 signed) -> verify + extract buyer email from order
 // custom info / remark -> derive a deterministic per-order activation code from
 // HMAC-SHA256(AUTH_CODE_SECRET, "synoptic-code:v1:" + email + ":" + order_id) -> pre-bind the
-// email hash in activation_codes -> send the code to the buyer via Afdian private message
+// email hash in activation_codes (an order without an email gets a code that the first activation binds) -> send the code to the buyer via Afdian private message
 // (send-msg API). A scheduled reconciliation pass polls query-order for dropped webhooks and
 // retries failed private-message delivery. No plaintext email or activation code is stored in D1.
 
@@ -192,12 +192,14 @@ function requireCodeSecret(env) {
 /**
  * Deterministic activation code for one (email, order) pair: 80 bits of HMAC-SHA256 output,
  * Base32-encoded as SW-XXXX-XXXX-XXXX-XXXX (same alphabet/format as auth-codes.py).
+ * Without an [email] (null) it is the code of an order that did not come with one.
  */
 export async function deriveActivationCode(env, email, orderId) {
   const secret = requireCodeSecret(env);
   const normalizedEmail = normalizeEmail(email);
   const order = String(orderId || "").trim();
-  if (!isValidEmail(normalizedEmail) || !order) throw new AfdianError("invalid_code_input", 400);
+  if ((email != null && !isValidEmail(normalizedEmail)) || !order) throw new AfdianError("invalid_code_input", 400);
+  const holder = email == null ? "no-email" : normalizedEmail;
   const key = await crypto.subtle.importKey(
     "raw",
     encoder.encode(secret),
@@ -206,7 +208,7 @@ export async function deriveActivationCode(env, email, orderId) {
     ["sign"]
   );
   const digest = new Uint8Array(
-    await crypto.subtle.sign("HMAC", key, encoder.encode(`synoptic-code:v1:${normalizedEmail}:${order}`))
+    await crypto.subtle.sign("HMAC", key, encoder.encode(`synoptic-code:v1:${holder}:${order}`))
   );
   const raw = base32Encode(digest, 16);
   return `SW-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}-${raw.slice(12, 16)}`;
@@ -369,7 +371,7 @@ function matchesAllowlist(env, order) {
   return true;
 }
 
-function formatAfdianMessage(code, order, redeemDays, downloadUrl) {
+function formatAfdianMessage(code, order, redeemDays, downloadUrl, hasEmail = true) {
   const lines = [
     "【SynopticWallpaper Pro 3D】",
     `激活码：${code}`,
@@ -377,7 +379,9 @@ function formatAfdianMessage(code, order, redeemDays, downloadUrl) {
   ];
   if (redeemDays > 0) lines.push(`请于发码起 ${redeemDays} 天内完成首次激活`);
   lines.push(
-    "激活方式：打开 App → 激活 Pro 3D → 填写下单时填写的邮箱 + 此激活码。",
+    hasEmail
+      ? "激活方式：打开 App → 激活 Pro 3D → 填写下单时填写的邮箱 + 此激活码。"
+      : "激活方式：打开 App → 激活 Pro 3D → 填写你常用的邮箱 + 此激活码。订单里没有找到邮箱，首次激活时填写的邮箱会与激活码绑定，请记住它。",
     "一码绑定 1 台设备；换设备请使用同一邮箱与激活码重新激活。",
     `订单号：${order.out_trade_no}`
   );
@@ -464,16 +468,29 @@ export async function processAfdianOrder(order, env, opts = {}) {
     return { status: "ignored", reason: "not_allowed" };
   }
 
-  const email = extractBuyerEmail(order);
-  if (!email) {
-    await upsertOrderRecord(db, { ...baseRecord, status: "needs_review", error: "email_missing" });
-    return { status: "needs_review", reason: "email_missing" };
-  }
   if (!String(env.AUTH_JWT_SECRET || "").trim()) throw new AfdianError("auth_not_configured", 503);
 
-  const eHash = await emailHash(env, email);
-  const code = await deriveActivationCode(env, email, outTradeNo);
-  const codeHash = await sha256Hex(normalizeActivationCode(code));
+  const priorOrder = await db
+    .prepare("SELECT status, message_sent_at FROM afdian_orders WHERE out_trade_no = ?")
+    .bind(outTradeNo)
+    .first();
+  if (priorOrder?.status === "fulfilled" || priorOrder?.message_sent_at != null) {
+    return { status: "fulfilled", duplicate: true };
+  }
+
+  // An order without a usable email is paid for all the same: its code is bound to the email that is
+  // entered at the first activation. The code of such an order may have been stored before the email came to light.
+  const email = extractBuyerEmail(order);
+  const candidates = [];
+  for (const holder of email ? [email, null] : [null]) {
+    const text = await deriveActivationCode(env, holder, outTradeNo);
+    candidates.push({
+      email: holder,
+      code: text,
+      codeHash: await sha256Hex(normalizeActivationCode(text)),
+      eHash: holder ? await emailHash(env, holder) : null,
+    });
+  }
   const redeemDays = redeemWindowDays(env);
   // Afdian licenses are permanent after activation; the code must be first activated within
   // redeemDays of issuance (payment), matching the product rule.
@@ -494,7 +511,7 @@ export async function processAfdianOrder(order, env, opts = {}) {
          VALUES (?, ?, 'pro', 1, NULL, NULL, ?, NULL, ?, NULL, 0, ?, ?, ?)
          ON CONFLICT DO NOTHING`
       )
-      .bind(codeId, codeHash, redeemBy, eHash, `afdian:${outTradeNo}`, nowMs, outTradeNo)
+      .bind(codeId, candidates[0].codeHash, redeemBy, candidates[0].eHash, `afdian:${outTradeNo}`, nowMs, outTradeNo)
       .run();
     codeRow = await db
       .prepare("SELECT id, code_hash, email_hash, expires_at, license_days, redeem_by, revoked_at FROM activation_codes WHERE order_id = ?")
@@ -502,12 +519,15 @@ export async function processAfdianOrder(order, env, opts = {}) {
       .first();
   }
   if (!codeRow) throw new AfdianError("code_insert_failed", 500);
-  if (codeRow.email_hash !== eHash || codeRow.code_hash !== codeHash) {
+  const issued = candidates.find((c) => c.codeHash === codeRow.code_hash);
+  if (!issued || (issued.eHash && codeRow.email_hash !== issued.eHash)) {
+    console.error("afdian order needs review: code conflict", outTradeNo);
     await upsertOrderRecord(db, {
-      ...baseRecord, status: "needs_review", code_id: codeRow.id, email_hash: eHash, error: "order_code_conflict",
+      ...baseRecord, status: "needs_review", code_id: codeRow.id, email_hash: candidates[0].eHash, error: "order_code_conflict",
     });
     return { status: "needs_review", reason: "order_code_conflict" };
   }
+  const { code, eHash } = issued;
   if (codeRow.revoked_at != null) {
     await upsertOrderRecord(db, {
       ...baseRecord, status: "revoked", code_id: codeRow.id, email_hash: eHash, error: "code_revoked",
@@ -515,13 +535,6 @@ export async function processAfdianOrder(order, env, opts = {}) {
     return { status: "revoked", code_id: codeRow.id };
   }
 
-  const priorOrder = await db
-    .prepare("SELECT status, message_sent_at FROM afdian_orders WHERE out_trade_no = ?")
-    .bind(outTradeNo)
-    .first();
-  if (priorOrder?.status === "fulfilled" || priorOrder?.message_sent_at != null) {
-    return { status: "fulfilled", duplicate: true, code_id: codeRow.id };
-  }
   if (opts.sendMessage === false) {
     await upsertOrderRecord(db, {
       ...baseRecord, status: "issued", code_id: codeRow.id, email_hash: eHash, error: null,
@@ -533,7 +546,7 @@ export async function processAfdianOrder(order, env, opts = {}) {
   const nowSec = Math.floor(nowMs / 1000);
   const downloadUrl = await signedDownloadUrl(env, outTradeNo);
   try {
-    await sendAfdianMessage(env, userId, formatAfdianMessage(code, order, redeemDays, downloadUrl), { fetchImpl, nowSec });
+    await sendAfdianMessage(env, userId, formatAfdianMessage(code, order, redeemDays, downloadUrl, Boolean(eHash)), { fetchImpl, nowSec });
   } catch (error) {
     const message = String(error?.message || error).slice(0, 200);
     await upsertOrderRecord(db, {
@@ -552,7 +565,7 @@ export async function processAfdianOrder(order, env, opts = {}) {
     status: "fulfilled",
     code_id: codeRow.id,
     email_hash: eHash,
-    error: null,
+    error: eHash ? null : "email_missing_bound_on_activation",
     updated_at: nowMs,
     message_sent_at: nowMs,
   });
@@ -580,11 +593,12 @@ export async function reconcileAfdianOrders(env, opts = {}) {
       const outTradeNo = String(order.out_trade_no || "").trim();
       if (!outTradeNo) continue;
       const existing = await env.AUTH_DB
-        .prepare("SELECT status, message_sent_at FROM afdian_orders WHERE out_trade_no = ?")
+        .prepare("SELECT status, error, message_sent_at FROM afdian_orders WHERE out_trade_no = ?")
         .bind(outTradeNo)
         .first();
       if (existing?.status === "fulfilled" || existing?.message_sent_at != null) continue;
-      if (existing?.status === "needs_review" || existing?.status === "ignored" || existing?.status === "revoked") continue;
+      // Orders set aside for want of an email by earlier versions are delivered now
+      if ((existing?.status === "needs_review" && existing.error !== "email_missing") || existing?.status === "ignored" || existing?.status === "revoked") continue;
       processed++;
       try {
         const result = await processAfdianOrder(order, env, { nowMs, fetchImpl });

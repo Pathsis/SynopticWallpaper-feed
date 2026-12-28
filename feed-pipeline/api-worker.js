@@ -239,6 +239,11 @@ export default {
     if (!key || key.includes("..") || key.startsWith("/") || key.includes("\\")) {
       return jsonResponse({ error: "not_found" }, 404, version);
     }
+    // What is paid for is asked for by its key: the profile is only a part of the address, and any other
+    // address of the same object (/v1/pro-assets/...) used to serve it to a free guest token.
+    if (key.startsWith("pro-assets/") && !(auth.kind === "jwt" && auth.plan === "pro")) {
+      return jsonResponse({ error: "pro_required" }, 403, version, { "WWW-Authenticate": 'Bearer realm="synoptic-pro"' });
+    }
     if (key === "retention.json") {
       return jsonResponse({ error: "not_found", key }, 404, version);
     }

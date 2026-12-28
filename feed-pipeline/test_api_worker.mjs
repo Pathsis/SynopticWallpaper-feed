@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker from "./api-worker.js";
+import { signAccessToken } from "./auth-service.js";
 
 const TOKEN = "test-token-123";
 
@@ -249,4 +250,26 @@ test("method, version, path and retention restrictions fail closed", async () =>
   assert.equal(retentionV2.status, 404);
   assert.equal(env.calls.get, 0);
   assert.equal(env.calls.head, 0);
+});
+
+test("Pro assets are served to Pro licenses only, whatever address asks for them", async () => {
+  const env = {
+    ...makeEnv({ "pro-assets/3d/east_asia_hillshade.jpg": "PAID", "pro-assets/3d/catalog.json": "{}", "gfs/a.png": "free" }),
+    AUTH_JWT_SECRET: "jwt-secret",
+  };
+  const now = Math.floor(Date.now() / 1000);
+  const jwt = (plan) => signAccessToken({ iss: "synoptic-auth", sub: "device-1", plan, iat: now, exp: now + 600 }, "jwt-secret");
+  const ask = async (path, token, method = "GET") =>
+    (await worker.fetch(new Request(`https://api.example${path}`, { method, headers: { Authorization: `Bearer ${token}` } }), env)).status;
+  const pro = await jwt("pro");
+  const free = await jwt("free");
+  assert.equal(await ask("/pro/v1/pro-assets/3d/east_asia_hillshade.jpg", pro), 200);
+  for (const prefix of ["/v1", "/v2", "/free/v1", "/pro/v1"]) {
+    for (const file of ["pro-assets/3d/east_asia_hillshade.jpg", "pro-assets/3d/catalog.json", "%70ro-assets/3d/catalog.json", "./pro-assets/3d/catalog.json"]) {
+      for (const token of [free, TOKEN]) {
+        for (const method of ["GET", "HEAD"]) assert.equal(await ask(`${prefix}/${file}`, token, method), 403, `${method} ${prefix}/${file}`);
+      }
+    }
+  }
+  assert.equal(await ask("/v1/gfs/a.png", free), 200);
 });

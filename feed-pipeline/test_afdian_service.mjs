@@ -324,17 +324,71 @@ test("invalid webhook signature and non-applicable orders have no side effects",
   assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM activation_codes").get().n, 0);
 });
 
-test("order without buyer email is flagged for review instead of issuing", async () => {
+async function activateOnWorker(env, code, email, deviceId) {
+  const res = await worker.fetch(
+    new Request("https://api.example/auth/activate", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, email, deviceId }),
+    }),
+    env
+  );
+  return { status: res.status, body: await res.json() };
+}
+
+test("order without buyer email still gets a code, bound to the email of the first activation", async () => {
   const env = makeEnv();
   const mock = mockAfdianFetch();
-  const order = baseOrder({ out_trade_no: "order-no-email-1", remark: "", custom_info: "", custom_order_id: "" });
+  const order = baseOrder({ out_trade_no: "order-no-email-1", remark: "请尽快发货", custom_info: "", custom_order_id: "" });
   const res = await withGlobalFetch(mock.fetchImpl, () => postWebhook(env, signWebhook(order)));
   assert.equal(res.status, 200);
-  assert.equal(mock.calls.filter((call) => call.url.endsWith("/send-msg")).length, 0);
+  const sent = mock.calls.filter((call) => call.url.endsWith("/send-msg"));
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].params.content, /填写你常用的邮箱/);
+  assert.doesNotMatch(sent[0].params.content, /下单时填写的邮箱/);
   const row = env.AUTH_DB.db.prepare("SELECT * FROM afdian_orders WHERE out_trade_no = ?").get(order.out_trade_no);
-  assert.equal(row.status, "needs_review");
-  assert.equal(row.error, "email_missing");
-  assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM activation_codes").get().n, 0);
+  assert.equal(row.status, "fulfilled");
+  assert.equal(row.error, "email_missing_bound_on_activation");
+  assert.equal(env.AUTH_DB.db.prepare("SELECT email_hash FROM activation_codes").get().email_hash, null);
+
+  const code = sent[0].params.content.match(/SW(?:-[A-Z0-9]{4}){4}/)[0];
+  assert.equal((await activateOnWorker(env, code, "first@example.com", "device-aaaa")).status, 200);
+  const other = await activateOnWorker(env, code, "second@example.com", "device-bbbb");
+  assert.equal(other.status, 403);
+  assert.equal(other.body.error, "email_mismatch");
+
+  // Neither a repeated webhook nor one that now carries an email sends or changes anything
+  for (const again of [order, { ...order, remark: "late@example.com" }]) {
+    assert.equal((await withGlobalFetch(mock.fetchImpl, () => postWebhook(env, signWebhook(again)))).status, 200);
+  }
+  assert.equal(mock.calls.filter((call) => call.url.endsWith("/send-msg")).length, 1);
+  assert.equal(env.AUTH_DB.db.prepare("SELECT status FROM afdian_orders").get().status, "fulfilled");
+});
+
+test("orders set aside earlier for want of an email are delivered by reconciliation, conflicts are not", async () => {
+  const db = new D1Mock();
+  const env = makeEnv(db);
+  const waiting = baseOrder({ out_trade_no: "order-waiting-1", remark: "" });
+  const conflict = baseOrder({ out_trade_no: "order-conflict-1", remark: "x@example.com" });
+  for (const [o, error] of [[waiting, "email_missing"], [conflict, "order_code_conflict"]]) {
+    db.exec(
+      "INSERT INTO afdian_orders (out_trade_no, user_id, status, error, created_at, updated_at) VALUES (?, ?, 'needs_review', ?, ?, ?)",
+      o.out_trade_no, o.user_id, error, Date.now(), Date.now()
+    );
+  }
+  const mock = mockAfdianFetch({ orderPages: [[waiting, conflict]] });
+  assert.deepEqual(await reconcileAfdianOrders(env, { fetchImpl: mock.fetchImpl }), { processed: 1, failed: 0 });
+  assert.equal(mock.calls.filter((call) => call.url.endsWith("/send-msg")).length, 1);
+});
+
+test("a code stored without an email is sent again after a failure, even if the email has come to light", async () => {
+  const env = makeEnv();
+  const order = baseOrder({ out_trade_no: "order-late-email-1", remark: "" });
+  const failing = mockAfdianFetch({ sendStatus: "fail" });
+  assert.equal((await processAfdianOrder(order, env, { fetchImpl: failing.fetchImpl })).status, "send_failed");
+  const ok = mockAfdianFetch();
+  const done = await processAfdianOrder({ ...order, remark: "late@example.com" }, env, { fetchImpl: ok.fetchImpl });
+  assert.equal(done.status, "fulfilled");
+  assert.equal(done.code, await deriveActivationCode(env, null, order.out_trade_no));
+  assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM activation_codes").get().n, 1);
 });
 
 test("send-msg failure is stored and retried by reconciliation without duplicating the code", async () => {
