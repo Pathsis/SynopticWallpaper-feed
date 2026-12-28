@@ -121,6 +121,7 @@ curl -sS -H "Authorization: Bearer $FEED_API_TOKEN" https://api.synoptic.pathos.
 | `radarUs` | NOAA MRMS CONUS composite reflectivity | ~4–6 min | `radar/north-america-us/<unix-time>.png` (RGBA PNG, north-first) |
 | `radarEu` | DWD RADOLAN WN central-Europe composite | ~5 min | `radar/europe-dwd/<unix-time>.png` (RGBA PNG, north-first) |
 | `fronts` | NOAA GFS 0.5°, 850 hPa heat, moisture and wind, 6 h rain | with each GFS cycle, `east-asia` only, 1 May to 20 July | stationary fronts as lines inside the region manifest itself, no files; found by `feed-pipeline/stationary_fronts.py`, the workflow adds the layer whenever `gfs` is asked for |
+| `cooling` | NOAA GFS 0.5°, 2 m temperature | with each GFS cycle, all regions | lines of 8, 10 and 12 degrees of fall within the next 24 h (colder side to the left) and the greatest falls, inside the region manifest itself, no files; `feed-pipeline/cooling.py`, the workflow adds the layer whenever `gfs` is asked for |
 | `typhoons` | CMA typhoon service (`typhoon.nmc.cn`) | 30 min when active, 3 h otherwise | `typhoons/<YYYYMMDD>/<hash>.json` (republished once per UTC day even when unchanged so the 3-day R2 lifecycle rule never expires the active manifest target) |
 
 Nothing is re-uploaded when the upstream cycle has not changed: each run compares with the

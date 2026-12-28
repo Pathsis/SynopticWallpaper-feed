@@ -34,6 +34,7 @@ import numpy as np
 import requests
 from PIL import Image
 
+import cooling
 import stationary_fronts
 
 try:
@@ -921,9 +922,11 @@ def gfs_half_degree_url(cycle: datetime, fhr: int) -> str:
     return f"{NOAA_GFS_S3}/gfs.{cycle:%Y%m%d}/{cycle:%H}/atmos/gfs.t{cycle:%H}z.pgrb2.0p50.f{fhr:03d}"
 
 
-def fetch_fronts_fields(cycle: datetime, fhr: int, wanted: dict[str, str]) -> dict[str, np.ndarray]:
+def fetch_fronts_fields(
+    cycle: datetime, fhr: int, wanted: dict[str, str], domain: tuple[float, float, float, float] = FRONTS_DOMAIN
+) -> dict[str, np.ndarray]:
     """
-    Half-degree GFS fields over FRONTS_DOMAIN, south row first. `wanted` maps "variable:level", or
+    Half-degree GFS fields over [domain], south row first. `wanted` maps "variable:level", or
     "variable:level:period" where one variable comes for several periods, to a name.
     """
     url = gfs_half_degree_url(cycle, fhr)
@@ -944,7 +947,7 @@ def fetch_fronts_fields(cycle: datetime, fhr: int, wanted: dict[str, str]) -> di
     def load(item: tuple[str, tuple[int, int | None]]) -> tuple[str, np.ndarray]:
         name, byte_range = item
         vals, north_lat, lon1, di, dj, _ni, _nj = decode_grib2_message(http_get_bytes(url, byte_range=byte_range, timeout=30))
-        return name, crop_domain(vals, north_lat, lon1, di, dj, FRONTS_DOMAIN)[::-1].astype(np.float64)
+        return name, crop_domain(vals, north_lat, lon1, di, dj, domain)[::-1].astype(np.float64)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         return dict(pool.map(load, ranges.items()))
@@ -1003,6 +1006,78 @@ def pack_fronts_layer(
     return {
         "schemaVersion": 1,
         "source": "NOAA GFS 0.5deg, 850 hPa",
+        "version": version,
+        "cycleUtc": iso_utc(cycle),
+        "publishedAt": iso_utc(now),
+        "nextExpectedAt": iso_utc(cycle + timedelta(hours=10, minutes=15)),
+        "region": region,
+        "frames": frames,
+    }, [], True
+
+
+# ---------------------------------------------------------------------------
+# Layer 1c: where it will be 8, 10 and 12 degrees colder at the same hour tomorrow
+# ---------------------------------------------------------------------------
+COOLING_FHRS = (0, 6, 12)
+COOLING_MOST_PEAKS = 6
+GLOBE = (0.0, 359.5, -90.0, 90.0)
+# The same six fields serve every region of a run
+_COOLING_CACHE: dict[tuple[datetime, int], np.ndarray] = {}
+
+
+def temperature_of_the_globe(cycle: datetime, fhr: int) -> np.ndarray:
+    key = (cycle, fhr)
+    if key not in _COOLING_CACHE:
+        _COOLING_CACHE[key] = fetch_fronts_fields(cycle, fhr, {"TMP:2 m above ground": "t"}, GLOBE)["t"]
+    return _COOLING_CACHE[key]
+
+
+def cooling_frame(valid: datetime, lines: list[tuple[int, np.ndarray]], peaks: list[tuple[float, float, float]]) -> dict[str, Any]:
+    """A line is "lon,lat lon,lat ..." with its degrees in `c`; a peak is "lon,lat,degrees", the greatest first."""
+    return {
+        "validUtc": iso_utc(valid),
+        "lines": [{"c": c, "line": " ".join(f"{lon:.2f},{lat:.2f}" for lon, lat in cooling.thin(line))} for c, line in lines],
+        "peaks": [f"{lon:.1f},{lat:.1f},{fall:.0f}" for lon, lat, fall in peaks[:COOLING_MOST_PEAKS]],
+    }
+
+
+def pack_cooling_layer(
+    now: datetime,
+    existing_layer: dict[str, Any] | None,
+    out_dir: Path,
+    force: bool,
+    region: str = DEFAULT_REGION,
+) -> tuple[dict[str, Any] | None, list[Path], bool]:
+    """Like the fronts it stands in the region manifest itself and has no files."""
+    picked = probe_latest_gfs_cycle(now)
+    if picked is None:
+        print("[cooling] No published NOAA GFS cycle found; keeping existing")
+        return existing_layer, [], False
+    cycle = picked[0]
+    version = f"{cycle:%Y%m%d_%HZ}"
+    if not force and existing_layer and existing_layer.get("version") == version:
+        print(f"[cooling:{region}] Already up to date at {version}")
+        return existing_layer, [], False
+    if not http_head_ok(gfs_half_degree_url(cycle, COOLING_FHRS[-1] + 24) + ".idx"):
+        print(f"[cooling:{region}] {version} is not complete yet; keeping existing")
+        return existing_layer, [], False
+    b = region_bounds(region)
+    bounds = (b["lonMin"], b["lonMax"], b["latMin"], b["latMax"])
+
+    def here(fhr: int) -> np.ndarray:
+        return crop_domain(temperature_of_the_globe(cycle, fhr)[::-1], 90.0, 0.0, cooling.STEP, cooling.STEP, bounds)[::-1]
+
+    fields = [fhr + ahead for fhr in COOLING_FHRS for ahead in (0, 24)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(fields)) as pool:
+        list(pool.map(lambda fhr: temperature_of_the_globe(cycle, fhr), fields))
+    frames = [
+        cooling_frame(cycle + timedelta(hours=fhr), *cooling.find(b["lonMin"], b["latMin"], here(fhr), here(fhr + 24)))
+        for fhr in COOLING_FHRS
+    ]
+    print(f"[cooling:{region}] {version}: " + ", ".join(f"{len(f['lines'])} lines" for f in frames))
+    return {
+        "schemaVersion": 1,
+        "source": "NOAA GFS 0.5deg, 2 m, next 24 h",
         "version": version,
         "cycleUtc": iso_utc(cycle),
         "publishedAt": iso_utc(now),
@@ -2677,6 +2752,7 @@ def main() -> int:
     runners_by_cli = {
         "gfs": ("gfs", pack_gfs_layer),
         "fronts": ("fronts", pack_fronts_layer),
+        "cooling": ("cooling", pack_cooling_layer),
         "ecmwf": ("ecmwfTemp", pack_ecmwf_layer),
         "ecmwfmodel": ("ecmwfModel", pack_ecmwf_model_layer),
         "hrrr": ("hrrr", pack_hrrr_layer),
@@ -2689,7 +2765,7 @@ def main() -> int:
     # Every (group, region) batch is uploaded immediately, so an ECMWF 503/timeout cannot
     # discard or delay already-packed GFS/fronts/HRRR/typhoons.
     layer_groups = (
-        ("fast", ("gfs", "fronts", "hrrr", "typhoons")),
+        ("fast", ("gfs", "fronts", "cooling", "hrrr", "typhoons")),
         ("radar", ("radar", "radarus", "radareu")),
         ("ecmwf", ("ecmwf", "ecmwfmodel")),
     )
