@@ -8,6 +8,7 @@
 //   direct APK is released so all existing buyer links keep working.
 
 import { hmacHex, verifyAccessToken } from "./auth-service.js";
+import { getObject, objectResponse } from "./partial-content.js";
 
 export const DIRECT_APK_KEY = "synopticwallpaper-direct.apk";
 export const DIRECT_APK_FILENAME = "SynopticWallpaper-direct.apk";
@@ -78,29 +79,35 @@ async function hasValidAppJwt(request, env) {
   return Boolean(await verifyAccessToken(token, secret));
 }
 
-function apkHeaders(obj, size) {
+function apkHeaders(obj) {
   const headers = new Headers();
   headers.set("Content-Type", "application/vnd.android.package-archive");
   headers.set("Content-Disposition", `attachment; filename="${DIRECT_APK_FILENAME}"`);
   headers.set("Cache-Control", "private, no-store");
   headers.set("X-Content-Type-Options", "nosniff");
-  if (size != null) headers.set("Content-Length", String(size));
+  if (obj.httpEtag) headers.set("ETag", obj.httpEtag);
+  if (obj.size != null) headers.set("Content-Length", String(obj.size));
   return headers;
 }
 
 async function serveCurrentApk(request, env) {
   const bucket = env.DOWNLOAD_BUCKET;
   if (!bucket) return jsonResponse({ error: "download_not_configured" }, 503);
-  let obj;
+  let found;
   try {
-    obj = request.method === "HEAD" ? await bucket.head(DIRECT_APK_KEY) : await bucket.get(DIRECT_APK_KEY);
+    found = request.method === "HEAD"
+      ? { obj: await bucket.head(DIRECT_APK_KEY) }
+      : await getObject(bucket, DIRECT_APK_KEY, request);
   } catch {
     return jsonResponse({ error: "download_unavailable" }, 503);
   }
-  if (!obj) return jsonResponse({ error: "apk_not_available" }, 404);
-  const headers = apkHeaders(obj, obj.size);
-  if (request.method === "HEAD") return new Response(null, { status: 200, headers });
-  return new Response(obj.body, { status: 200, headers });
+  if (!found.obj) return jsonResponse({ error: "apk_not_available" }, 404);
+  const headers = apkHeaders(found.obj);
+  if (request.method === "HEAD") {
+    headers.set("Accept-Ranges", "bytes");
+    return new Response(null, { status: 200, headers });
+  }
+  return objectResponse(found, headers);
 }
 
 export async function handleDownloadRequest(request, env) {
@@ -192,22 +199,5 @@ export async function handleDownloadRequest(request, env) {
   if (!codeRow) return jsonResponse({ error: "order_not_found" }, 404);
   if (codeRow.revoked_at != null) return jsonResponse({ error: "order_revoked" }, 403);
 
-  const bucket = env.DOWNLOAD_BUCKET;
-  if (!bucket) return jsonResponse({ error: "download_not_configured" }, 503);
-  let obj;
-  try {
-    obj = request.method === "HEAD" ? await bucket.head(DIRECT_APK_KEY) : await bucket.get(DIRECT_APK_KEY);
-  } catch {
-    return jsonResponse({ error: "download_unavailable" }, 503);
-  }
-  if (!obj) return jsonResponse({ error: "apk_not_available" }, 404);
-
-  const headers = new Headers();
-  headers.set("Content-Type", "application/vnd.android.package-archive");
-  headers.set("Content-Disposition", `attachment; filename="${DIRECT_APK_FILENAME}"`);
-  headers.set("Cache-Control", "private, no-store");
-  headers.set("X-Content-Type-Options", "nosniff");
-  if (obj.size != null) headers.set("Content-Length", String(obj.size));
-  if (request.method === "HEAD") return new Response(null, { status: 200, headers });
-  return new Response(obj.body, { status: 200, headers });
+  return serveCurrentApk(request, env);
 }

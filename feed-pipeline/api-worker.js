@@ -18,6 +18,7 @@
 import { deleteSpentTokens, handleAuthRequest, verifyAccessToken } from "./auth-service.js";
 import { handleAfdianRequest, reconcileAfdianOrders } from "./afdian-service.js";
 import { handleDownloadRequest } from "./download-service.js";
+import { getObject, objectResponse } from "./partial-content.js";
 
 const API_VERSIONS = new Set(["v1", "v2"]);
 
@@ -265,21 +266,22 @@ export default {
       storageKey = `free2d/${key}`;
     }
     async function fetchObject(candidateKey) {
-      if (request.method === "HEAD" && !isRegionManifestKey(candidateKey)) {
-        return bucket.head(candidateKey);
-      }
-      return bucket.get(candidateKey);
+      // A manifest is put together below: always whole
+      if (isRegionManifestKey(candidateKey)) return { obj: await bucket.get(candidateKey) };
+      if (request.method === "HEAD") return { obj: await bucket.head(candidateKey) };
+      return getObject(bucket, candidateKey, request);
     }
-    let obj;
+    let found;
     try {
-      obj = await fetchObject(storageKey);
-      if (!obj && storageKey !== key) {
+      found = await fetchObject(storageKey);
+      if (!found.obj && storageKey !== key) {
         storageKey = key;
-        obj = await fetchObject(storageKey);
+        found = await fetchObject(storageKey);
       }
     } catch {
       return jsonResponse({ error: "storage_unavailable", key }, 502, version);
     }
+    const { obj } = found;
     if (!obj) {
       return jsonResponse({ error: "not_found", key }, 404, version);
     }
@@ -316,9 +318,10 @@ export default {
     }
     if (request.method === "HEAD") {
       headers.set("Content-Length", String(obj.size));
+      headers.set("Accept-Ranges", "bytes");
       return new Response(null, { status: 200, headers });
     }
-    return new Response(obj.body, { status: 200, headers });
+    return objectResponse(found, headers);
   },
 
   // Cron reconciliation for Afdian orders (wrangler.toml [triggers] crons). No-op until

@@ -34,7 +34,7 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
 | `POST /afdian/webhook` | 爱发电订单 Webhook：RSA-SHA256 验签（若签名缺失/不匹配则强制用 OpenAPI `query-order` 反查权威订单；控制台样例测试单仅返回 `ec:200` 不发码）→ 从订单自定义信息/留言提取买家邮箱 → 按订单号派生一单一码 → 预绑定 `email_hash` 写入 D1（14 天授权从首次激活起算）→ 调用爱发电 `send-msg` 自动私信把激活码 + 签名 APK 下载链接发给买家 |
 | `GET/HEAD /download/direct?o=<order>&t=<token>` | 校验 `t = HMAC-SHA256(DOWNLOAD_SECRET‖AUTH_CODE_SECRET‖AUTH_JWT_SECRET, "download:v1:"+order)` 前 32 位十六进制；订单须存在于 `activation_codes` 且未吊销；从 R2 `DOWNLOAD_BUCKET`（`synoptic-downloads`，key `synopticwallpaper-direct.apk`）流式返回直接分发 APK。新版本发布覆盖同一 key 即可，买家旧链接继续有效 |
 | `GET/HEAD /download/direct/latest.json` | App 内检查更新：要求有效 guest/Pro JWT，读取 R2 `synoptic-downloads/latest.json`（versionCode/versionName/sha256/size/notes/apkUrl/publishedAt），`no-store` |
-| `GET/HEAD /download/direct/latest` | App 内下载当前 direct APK：要求有效 guest/Pro JWT，返回 `DOWNLOAD_BUCKET/synopticwallpaper-direct.apk`，App 侧校验大小与 SHA-256 后交系统安装器 |
+| `GET/HEAD /download/direct/latest` | App 内下载当前 direct APK：要求有效 guest/Pro JWT，返回 `DOWNLOAD_BUCKET/synopticwallpaper-direct.apk`，App 侧校验大小与 SHA-256 后交系统安装器。与 `/download/direct`、`pro-assets/` 及其他文件一样支持断点续传（`partial-content.js`：单段 `Range`、`If-Range`，返回 206/416；下载途中文件被替换则整份重发）；manifest 始终整份返回 |
 | Cron `*/10 * * * *` | `api-worker.js` 的 `scheduled` 调 `reconcileAfdianOrders`：用 `query-order` 对账漏推订单并重试失败的私信发送（未配置爱发电密钥时自动 no-op） |
 
 - D1 绑定 `AUTH_DB` → 数据库 `synoptic-auth`，初始化：`wrangler d1 execute synoptic-auth --file=auth-schema.sql --remote`。旧数据库升级：`wrangler d1 execute synoptic-auth --file=auth-migrations/20261228-afdian-orders.sql --remote` 与 `wrangler d1 execute synoptic-auth --file=auth-migrations/20261228-license-days.sql --remote`（`order_id`、`afdian_orders`、`license_days`）。
