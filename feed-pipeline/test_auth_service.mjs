@@ -347,3 +347,84 @@ test("feed gateway accepts valid activation JWTs while keeping the legacy token"
   );
   assert.equal(legacyPro.status, 403);
 });
+
+test("allowRebind:false rejects a previously evicted device without kicking the current one", async () => {
+  const env = authEnv();
+  addCode(env.AUTH_DB, { maxDevices: 1, plan: "pro" });
+  const first = await post("/auth/activate", { code: CODE, email: EMAIL, deviceId: "device-aaaaaaaa", deviceName: "Fold5" }, env);
+  assert.equal(first.status, 200);
+  const second = await post("/auth/activate", { code: CODE, email: EMAIL, deviceId: "device-bbbbbbbb", deviceName: "NewPhone" }, env);
+  assert.equal(second.status, 200);
+  const secondBody = await second.json();
+
+  // Old device A silently recovers after being evicted by B: must fail and never revoke B.
+  const oldRecover = await post(
+    "/auth/activate",
+    { code: CODE, email: EMAIL, deviceId: "device-aaaaaaaa", allowRebind: false },
+    env
+  );
+  assert.equal(oldRecover.status, 403);
+  assert.equal((await oldRecover.json()).error, "device_revoked");
+  const bRefresh = await post("/auth/refresh", { refreshToken: secondBody.refreshToken, deviceId: "device-bbbbbbbb" }, env);
+  assert.equal(bRefresh.status, 200);
+  const activeRows = env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM devices WHERE revoked_at IS NULL").get().n;
+  assert.equal(activeRows, 1);
+});
+
+test("allowRebind:false blocks a fresh device at the one-device limit without evicting the active one", async () => {
+  const env = authEnv();
+  addCode(env.AUTH_DB, { maxDevices: 1, plan: "pro" });
+  const first = await post("/auth/activate", { code: CODE, email: EMAIL, deviceId: "device-aaaaaaaa" }, env);
+  assert.equal(first.status, 200);
+  const firstBody = await first.json();
+
+  const fresh = await post(
+    "/auth/activate",
+    { code: CODE, email: EMAIL, deviceId: "device-cccccccc", allowRebind: false },
+    env
+  );
+  assert.equal(fresh.status, 403);
+  assert.equal((await fresh.json()).error, "device_revoked");
+  const currentRefresh = await post("/auth/refresh", { refreshToken: firstBody.refreshToken, deviceId: "device-aaaaaaaa" }, env);
+  assert.equal(currentRefresh.status, 200);
+  const activeRows = env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM devices WHERE revoked_at IS NULL").get().n;
+  assert.equal(activeRows, 1);
+});
+
+test("allowRebind:true lets an evicted old device return after the 24h cooldown and revokes the current one", async () => {
+  const env = authEnv();
+  addCode(env.AUTH_DB, { maxDevices: 1, plan: "pro" });
+  const a = await post("/auth/activate", { code: CODE, email: EMAIL, deviceId: "device-aaaaaaaa" }, env);
+  assert.equal(a.status, 200);
+  const b = await post("/auth/activate", { code: CODE, email: EMAIL, deviceId: "device-bbbbbbbb" }, env);
+  assert.equal(b.status, 200);
+  const bBody = await b.json();
+
+  // Returning immediately to old device A is blocked by the 24h cooldown.
+  const early = await post(
+    "/auth/activate",
+    { code: CODE, email: EMAIL, deviceId: "device-aaaaaaaa", allowRebind: true },
+    env
+  );
+  assert.equal(early.status, 429);
+  const earlyBody = await early.json();
+  assert.equal(earlyBody.error, "rebind_cooldown");
+  assert.ok(earlyBody.nextRebindAt > Date.now());
+
+  // Simulate >24h elapsed since the last rebind.
+  env.AUTH_DB.exec(
+    "UPDATE activation_codes SET last_rebind_at = ? WHERE id = ?",
+    Date.now() - 24 * 60 * 60 * 1000 - 5000,
+    "code_test_1"
+  );
+  const back = await post(
+    "/auth/activate",
+    { code: CODE, email: EMAIL, deviceId: "device-aaaaaaaa", allowRebind: true },
+    env
+  );
+  assert.equal(back.status, 200);
+  const bRefresh = await post("/auth/refresh", { refreshToken: bBody.refreshToken, deviceId: "device-bbbbbbbb" }, env);
+  assert.equal(bRefresh.status, 401);
+  const row = env.AUTH_DB.db.prepare("SELECT rebind_count FROM activation_codes WHERE id = ?").get("code_test_1");
+  assert.equal(row.rebind_count, 2);
+});

@@ -219,6 +219,7 @@ async function activate(request, env, nowMs = Date.now()) {
   const email = normalizeEmail(body.email);
   const deviceId = String(body.deviceId || "").trim();
   const deviceName = String(body.deviceName || "").trim().slice(0, 80);
+  const allowRebind = body.allowRebind !== false;
   if (code.length < 8 || code.length > CODE_MAX_LEN) throw new HttpError(400, "invalid_code");
   if (!isValidEmail(email)) throw new HttpError(400, "invalid_email");
   if (!DEVICE_ID_RE.test(deviceId)) throw new HttpError(400, "invalid_device");
@@ -264,35 +265,65 @@ async function activate(request, env, nowMs = Date.now()) {
     codeRow.expires_at = expiry;
   }
 
+  const maxDevices = Number(codeRow.max_devices || 1);
+  async function revokeActiveDevices(activeDevices) {
+    for (const old of activeDevices) {
+      await db.prepare("UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").bind(nowMs, old.id).run();
+      await db.prepare("UPDATE refresh_tokens SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL").bind(nowMs, old.id).run();
+    }
+  }
+  function assertRebindCooldown() {
+    if (codeRow.last_rebind_at != null && nowMs - codeRow.last_rebind_at < REBIND_COOLDOWN_MS) {
+      throw new HttpError(429, "rebind_cooldown", codeRow.last_rebind_at + REBIND_COOLDOWN_MS);
+    }
+  }
+  async function recordRebind() {
+    await db
+      .prepare("UPDATE activation_codes SET last_rebind_at = ?, rebind_count = COALESCE(rebind_count, 0) + 1 WHERE id = ?")
+      .bind(nowMs, codeRow.id)
+      .run();
+  }
+
   let device = await db
     .prepare("SELECT id, revoked_at FROM devices WHERE code_id = ? AND device_hash = ?")
     .bind(codeRow.id, deviceHash)
     .first();
   if (device) {
-    if (device.revoked_at != null) throw new HttpError(403, "device_revoked");
-    await db
-      .prepare("UPDATE devices SET last_seen_at = ?, device_name = ? WHERE id = ?")
-      .bind(nowMs, deviceName, device.id)
-      .run();
+    if (device.revoked_at != null) {
+      // A previously evicted device (e.g. device A after A -> B switch) can only come back by
+      // explicit manual rebind on a single-device license, after the 24h cooldown. Silent recovery
+      // (allowRebind:false) must never kick the currently active device.
+      if (!allowRebind) throw new HttpError(403, "device_revoked");
+      if (maxDevices !== 1) throw new HttpError(403, "device_revoked");
+      assertRebindCooldown();
+      const active = await db
+        .prepare("SELECT id FROM devices WHERE code_id = ? AND revoked_at IS NULL")
+        .bind(codeRow.id)
+        .all();
+      await revokeActiveDevices(active?.results || []);
+      await recordRebind();
+      await db
+        .prepare("UPDATE devices SET revoked_at = NULL, last_seen_at = ?, device_name = ? WHERE id = ?")
+        .bind(nowMs, deviceName, device.id)
+        .run();
+    } else {
+      await db
+        .prepare("UPDATE devices SET last_seen_at = ?, device_name = ? WHERE id = ?")
+        .bind(nowMs, deviceName, device.id)
+        .run();
+    }
   } else {
     const active = await db
       .prepare("SELECT id FROM devices WHERE code_id = ? AND revoked_at IS NULL")
       .bind(codeRow.id)
       .all();
     const activeDevices = active?.results || [];
-    if (activeDevices.length >= Number(codeRow.max_devices || 1)) {
-      if (Number(codeRow.max_devices || 1) === 1 && activeDevices.length >= 1) {
-        if (codeRow.last_rebind_at != null && nowMs - codeRow.last_rebind_at < REBIND_COOLDOWN_MS) {
-          throw new HttpError(429, "rebind_cooldown", codeRow.last_rebind_at + REBIND_COOLDOWN_MS);
-        }
-        for (const old of activeDevices) {
-          await db.prepare("UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").bind(nowMs, old.id).run();
-          await db.prepare("UPDATE refresh_tokens SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL").bind(nowMs, old.id).run();
-        }
-        await db
-          .prepare("UPDATE activation_codes SET last_rebind_at = ?, rebind_count = COALESCE(rebind_count, 0) + 1 WHERE id = ?")
-          .bind(nowMs, codeRow.id)
-          .run();
+    if (activeDevices.length >= maxDevices) {
+      if (!allowRebind) throw new HttpError(403, "device_revoked");
+      if (maxDevices === 1 && activeDevices.length >= 1) {
+        assertRebindCooldown();
+        await revokeActiveDevices(activeDevices);
+        await recordRebind();
       } else {
         throw new HttpError(403, "device_limit_reached");
       }

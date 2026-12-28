@@ -28,7 +28,7 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
 | :--- | :--- |
 | `GET /auth/health` | 返回 `{ok:true, service:"synoptic-auth"}` |
 | `POST /auth/guest` | `{deviceId}` → 免登录免费 2D 用 guest JWT（`plan=free`，12h，不写 D1） |
-| `POST /auth/activate` | `{code, email, deviceId, deviceName?}` → 校验激活码哈希、预绑定邮箱哈希、有效期、一机一码自动换绑（24h 冷却），返回 `accessToken`、`refreshToken`、`accessExpiresAt`、`plan`、`licenseExpiresAt` |
+| `POST /auth/activate` | `{code, email, deviceId, deviceName?, allowRebind?}` → 校验激活码哈希、预绑定邮箱哈希、有效期、一机一码自动换绑（24h 冷却），返回 `accessToken`、`refreshToken`、`accessExpiresAt`、`plan`、`licenseExpiresAt`；`allowRebind:false`（静默恢复，默认 `true` 兼容旧客户端）在设备已被淘汰/新设备撞上限时只返回 `403 device_revoked`，绝不反踢当前活跃设备 |
 | `POST /auth/refresh` | `{refreshToken, deviceId}` → 轮换 refresh token 并返回新令牌；重放旧 token、设备不匹配、吊销/过期返回 401 |
 | `GET /afdian/health` | 返回 `{ok:true, service:"synoptic-afdian", configured}`（不泄露密钥） |
 | `POST /afdian/webhook` | 爱发电订单 Webhook：RSA-SHA256 验签（若签名缺失/不匹配则强制用 OpenAPI `query-order` 反查权威订单；控制台样例测试单仅返回 `ec:200` 不发码）→ 从订单自定义信息/留言提取买家邮箱 → 按订单号派生一单一码 → 预绑定 `email_hash` 写入 D1（14 天授权从首次激活起算）→ 调用爱发电 `send-msg` 自动私信把激活码 + 签名 APK 下载链接发给买家 |
@@ -38,9 +38,10 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
 | Cron `*/10 * * * *` | `api-worker.js` 的 `scheduled` 调 `reconcileAfdianOrders`：用 `query-order` 对账漏推订单并重试失败的私信发送（未配置爱发电密钥时自动 no-op） |
 
 - D1 绑定 `AUTH_DB` → 数据库 `synoptic-auth`，初始化：`wrangler d1 execute synoptic-auth --file=auth-schema.sql --remote`。旧数据库升级：`wrangler d1 execute synoptic-auth --file=auth-migrations/20261228-afdian-orders.sql --remote` 与 `wrangler d1 execute synoptic-auth --file=auth-migrations/20261228-license-days.sql --remote`（`order_id`、`afdian_orders`、`license_days`）。
+- `allowRebind` 语义：手动激活传 `allowRebind:true`（或省略），被淘汰的旧设备（同 `deviceId`）需等待 24h 冷却后才可手动重新绑定并吊销当前设备；客户端静默恢复（刷新失败后用保存的邮箱+激活码重激活）传 `allowRebind:false`，旧设备只得到 `403 device_revoked`，不会把新手机踢下线。
 - 密钥（`wrangler secret put <NAME> -c wrangler.toml`）：
   - `AUTH_JWT_SECRET`：签发/校验 30 分钟 access JWT（旧 `FEED_API_TOKEN` 继续兼容 Play/旧包）
-  - `AUTH_EMAIL_SECRET`：邮箱 HMAC 密钥（未设置时回退 `AUTH_JWT_SECRET`，建议独立设置）
+  - `AUTH_EMAIL_SECRET`：邮箱 HMAC 密钥（未设置时回退 `AUTH_JWT_SECRET`）。**切勿直接生成新随机值覆盖**：D1 里已有用户的 `email_hash` 可能仍由 `AUTH_JWT_SECRET` 派生，直接设置新值会导致老用户 `email_mismatch`；如需独立密钥，应在后台将当前的 `AUTH_JWT_SECRET` 同值复制到 `AUTH_EMAIL_SECRET` 固化后再考虑轮换方案。建议同时在 Cloudflare Security → WAF Rate Limiting 对 `/auth/*` 配置单 IP 10 秒 ≤ 10 次限流，防激活码/邮箱暴力尝试。
   - `AUTH_CODE_SECRET`：爱发电确定性发码 HMAC 密钥（未设置时回退 `AUTH_JWT_SECRET`；必须与 `AUTH_EMAIL_SECRET`/`AUTH_JWT_SECRET` 分开更稳）
   - `AFDIAN_USER_ID` / `AFDIAN_TOKEN`：爱发电开发者后台 `https://afdian.com/dashboard/dev` 的创作者 user_id 与 API Token（只参与 OpenAPI 签名，不写入日志）；2026-12-28 已配置，`/afdian/health` 为 `configured:true`，在创作者认证完成前 Webhook URL 保存会被平台拦截，但每 10 分钟 cron 会主动 `query-order` 自动发码
 - 邮箱/激活码：D1 只保存邮箱 `HMAC-SHA256("synoptic-email:"+email)` 与激活码 `SHA-256`，明文邮箱只用于当次派生/发私信，不落库；`afdian_orders` 记录处理状态（`fulfilled` / `send_failed` / `needs_review`）。
