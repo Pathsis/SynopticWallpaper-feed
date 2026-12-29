@@ -41,7 +41,14 @@ export async function getObject(bucket, key, request) {
 export function objectResponse({ obj, part, unsatisfiable }, headers) {
   headers.set("Accept-Ranges", "bytes");
   if (unsatisfiable) {
-    return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${obj.size}`, "Accept-Ranges": "bytes" } });
+    const headers416 = new Headers(headers);
+    headers416.delete("Content-Length");
+    headers416.delete("Content-Type");
+    headers416.delete("Content-Disposition");
+    headers416.delete("ETag");
+    headers416.set("Content-Range", `bytes */${obj.size}`);
+    headers416.set("Accept-Ranges", "bytes");
+    return new Response(null, { status: 416, headers: headers416 });
   }
   if (!part) return new Response(obj.body, { status: 200, headers });
   headers.set("Content-Range", `bytes ${part.start}-${part.end}/${obj.size}`);

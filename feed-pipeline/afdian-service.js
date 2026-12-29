@@ -464,8 +464,10 @@ export async function processAfdianOrder(order, env, opts = {}) {
     return { status: "ignored", reason: "not_product" };
   }
   if (!matchesAllowlist(env, order)) {
-    // Another product of the shop, or a list that is out of date: the log tells which
+    // Another product of the shop, or a list that is out of date: record it so reconciliation does not keep retrying,
+    // and leave the log to tell which product it was.
     console.log("afdian order for another product", outTradeNo, baseRecord.plan_id || "", baseRecord.sku_id || "");
+    await upsertOrderRecord(db, { ...baseRecord, status: "ignored", error: "not_allowed" });
     return { status: "ignored", reason: "not_allowed" };
   }
 
@@ -598,6 +600,23 @@ export async function reconcileAfdianOrders(env, opts = {}) {
         .bind(outTradeNo)
         .first();
       if (existing?.status === "fulfilled" || existing?.message_sent_at != null) continue;
+      if (!matchesAllowlist(env, order)) {
+        // Keep a trace without spending the per-run allowance on other products
+        if (!existing) {
+          await upsertOrderRecord(env.AUTH_DB, {
+            out_trade_no: outTradeNo,
+            user_id: String(order.user_id || "").trim() || null,
+            plan_id: order.plan_id ? String(order.plan_id) : null,
+            product_type: order.product_type != null ? Number(order.product_type) : null,
+            sku_id: firstSkuId(order),
+            status: "ignored",
+            error: "not_allowed",
+            created_at: nowMs,
+            updated_at: nowMs,
+          });
+        }
+        continue;
+      }
       // Orders set aside for want of an email by earlier versions are delivered now
       if ((existing?.status === "needs_review" && existing.error !== "email_missing") || existing?.status === "ignored" || existing?.status === "revoked") continue;
       processed++;

@@ -697,3 +697,21 @@ test("only the product on the list of wrangler.toml gets a code", async () => {
   await buy("order-pro-variant-only", "", sku);
   assert.equal(codes(), 3);
 });
+
+test("reconciliation does not let orders for other products starve the Pro order", async () => {
+  const db = new D1Mock();
+  const env = makeEnv(db, { AFDIAN_ALLOWED_PLAN_IDS: "PLAN_PRO", AFDIAN_ALLOWED_SKU_IDS: "" });
+  const other = Array.from({ length: 25 }, (_, n) => baseOrder({
+    out_trade_no: `order-other-${n}`,
+    plan_id: "PLAN_OTHER",
+    sku_detail: [],
+    remark: `buyer${n}@example.com`,
+  }));
+  const pro = baseOrder({ out_trade_no: "order-pro-late", plan_id: "PLAN_PRO", remark: "pro@example.com" });
+  const mock = mockAfdianFetch({ orderPages: [[...other, pro]] });
+  const result = await reconcileAfdianOrders(env, { fetchImpl: mock.fetchImpl });
+  assert.deepEqual(result, { processed: 1, failed: 0 });
+  assert.equal(db.db.prepare("SELECT COUNT(*) AS n FROM activation_codes").get().n, 1);
+  assert.equal(db.db.prepare("SELECT status FROM afdian_orders WHERE out_trade_no = ?").get("order-pro-late").status, "fulfilled");
+  assert.equal(db.db.prepare("SELECT COUNT(*) AS n FROM afdian_orders WHERE status = 'ignored' AND error = 'not_allowed'").get().n, 25);
+});

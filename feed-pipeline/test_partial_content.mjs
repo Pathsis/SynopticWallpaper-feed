@@ -77,6 +77,9 @@ for (const path of [APK, TERRAIN]) {
     for (const range of ["bytes=16-", "bytes=-0"]) {
       const behind = await ask(path, { Range: range });
       assert.deepEqual([behind.status, behind.text, behind.range], [416, "", "bytes */16"], range);
+      assert.equal(behind.headers.get("X-Content-Type-Options"), "nosniff");
+      assert.equal(behind.headers.get("Cache-Control"), whole.headers.get("Cache-Control"));
+      assert.equal(behind.headers.get("Content-Length"), null);
     }
     for (const range of ["bytes=5-2", "bytes=0-1,4-5", "lines=1-2", "bytes=-", "nonsense"]) {
       const odd = await ask(path, { Range: range });

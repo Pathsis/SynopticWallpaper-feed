@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import {
   deleteSpentTokens,
+  emailHash,
   handleAuthRequest,
   networkOf,
   normalizeActivationCode,
@@ -466,22 +467,23 @@ test("a device gets one trial: three days from when the terrain is there, no mat
   const deviceId = "aid_0123456789abcdef";
   const first = await post("trial", { deviceId, deviceName: "Phone" });
   assert.equal(first.status, 200);
-  assert.deepEqual([first.trial, first.trialBegun, first.plan, first.licenseExpiresAt], [true, false, "pro", start + 10 * day]);
+  assert.deepEqual([first.trial, first.trialBegun, first.plan, first.licenseExpiresAt], [true, false, "pro", start + 4 * day]);
   assert.equal((await verifyAccessToken(first.accessToken, JWT_SECRET)).plan, "pro");
 
-  // The terrain took two days; asking to begin again, or after a new installation, adds nothing
-  t.mock.timers.setTime(start + 2 * day);
+  // Waiting one day without arriving: asking to begin now returns trialBegun true and ends when waiting would have
+  t.mock.timers.setTime(start + day);
   const begun = await post("trial", { deviceId, begin: true });
-  assert.deepEqual([begun.trialBegun, begun.licenseExpiresAt], [true, start + 5 * day]);
-  t.mock.timers.setTime(start + 4 * day);
+  assert.deepEqual([begun.trialBegun, begun.licenseExpiresAt], [true, start + 4 * day]);
+  t.mock.timers.setTime(start + 2 * day);
+  let latest = begun;
   for (const body of [{ deviceId, begin: true }, { deviceId }]) {
-    const again = await post("trial", body);
-    assert.deepEqual([again.trialBegun, again.licenseExpiresAt], [true, start + 5 * day]);
+    latest = await post("trial", body);
+    assert.deepEqual([latest.trialBegun, latest.licenseExpiresAt], [true, start + 4 * day]);
   }
-  const refreshed = await post("refresh", { deviceId, refreshToken: begun.refreshToken });
-  assert.deepEqual([refreshed.status, refreshed.licenseExpiresAt], [200, start + 5 * day]);
+  const refreshed = await post("refresh", { deviceId, refreshToken: latest.refreshToken });
+  assert.deepEqual([refreshed.status, refreshed.licenseExpiresAt], [200, start + 4 * day]);
 
-  t.mock.timers.setTime(start + 5 * day);
+  t.mock.timers.setTime(start + 4 * day);
   for (const body of [{ deviceId }, { deviceId, begin: true }]) {
     const over = await post("trial", body);
     assert.deepEqual([over.status, over.error], [403, "trial_used"]);
@@ -490,9 +492,10 @@ test("a device gets one trial: three days from when the terrain is there, no mat
 
   // Begun late, it ends when the waiting would have anyway; never begun, too
   const late = "aid_late_device";
-  await post("trial", { deviceId: late });
   t.mock.timers.setTime(start + 14 * day);
-  assert.equal((await post("trial", { deviceId: late, begin: true })).licenseExpiresAt, start + 15 * day);
+  await post("trial", { deviceId: late });
+  const begunLate = await post("trial", { deviceId: late, begin: true });
+  assert.deepEqual([begunLate.trialBegun, begunLate.licenseExpiresAt], [true, start + 17 * day]);
 
   // A purchase on the same device is a license of its own, and the trial can be redeemed by no code
   addCode(db);
@@ -504,10 +507,86 @@ test("a device gets one trial: three days from when the terrain is there, no mat
   assert.equal((await handleAuthRequest(new Request("https://api.example/auth/trial"), env)).status, 405);
 });
 
+test("a trial skipped at the first refresh starts counting after 30 minutes and keeps refresh tokens tidy", async (t) => {
+  const db = new D1Mock();
+  const env = { AUTH_DB: db, AUTH_JWT_SECRET: JWT_SECRET };
+  const day = 86_400_000;
+  const start = Date.UTC(2026, 11, 29);
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const post = async (path, body) => {
+    const res = await handleAuthRequest(new Request(`https://api.example/auth/${path}`, { method: "POST", body: JSON.stringify(body) }), env);
+    return { status: res.status, ...(await res.json()) };
+  };
+  const deviceId = "aid_auto_refresh";
+  const first = await post("trial", { deviceId });
+  const rowDeviceId = db.db.prepare("SELECT id FROM devices WHERE code_id LIKE 'trial_%' LIMIT 1").get()?.id;
+  assert.ok(rowDeviceId);
+
+  // Before the first access token can expire, refresh does not shorten the waiting period yet
+  t.mock.timers.setTime(start + 29 * 60 * 1000);
+  const early = await post("refresh", { deviceId, refreshToken: first.refreshToken });
+  assert.deepEqual([early.status, early.licenseExpiresAt], [200, start + 4 * day]);
+
+  // Later refreshes start the three days by themselves, without begin:true
+  t.mock.timers.setTime(start + 31 * 60 * 1000);
+  const auto = await post("refresh", { deviceId, refreshToken: early.refreshToken });
+  assert.equal(auto.status, 200);
+  const expected = start + 31 * 60 * 1000 + 3 * day;
+  assert.equal(auto.licenseExpiresAt, expected);
+  assert.equal(db.db.prepare("SELECT expires_at FROM activation_codes WHERE id LIKE 'trial_%'").get().expires_at, expected);
+  assert.equal((await post("refresh", { deviceId, refreshToken: early.refreshToken })).status, 401);
+  for (const row of db.db.prepare("SELECT expires_at, revoked_at FROM refresh_tokens WHERE device_id = ? AND revoked_at IS NULL").all(rowDeviceId)) {
+    assert.ok(row.expires_at <= expected);
+  }
+
+  // Asking again revokes the previous refresh token and never moves the end date
+  const again = await post("trial", { deviceId });
+  assert.deepEqual([again.trialBegun, again.licenseExpiresAt], [true, expected]);
+  assert.equal((await post("refresh", { deviceId, refreshToken: auto.refreshToken })).status, 401);
+  const next = await post("refresh", { deviceId, refreshToken: again.refreshToken });
+  assert.deepEqual([next.status, next.licenseExpiresAt], [200, expected]);
+  for (const row of db.db.prepare("SELECT expires_at FROM refresh_tokens WHERE device_id = ? AND revoked_at IS NULL").all(rowDeviceId)) {
+    assert.ok(row.expires_at <= expected);
+  }
+});
+
+test("an unbound code binds only one email under a concurrent first activation", async () => {
+  class RacingD1 extends D1Mock {
+    prepare(sql) {
+      const adapter = super.prepare(sql);
+      if (!this.raced && sql.startsWith("UPDATE activation_codes SET email_hash")) {
+        adapter.run = async () => {
+          this.raced = true;
+          // Another first activation bound a different email before this update ran
+          this.exec(
+            "UPDATE activation_codes SET email_hash = ? WHERE id = ?",
+            await emailHash(env, "other@example.com"),
+            "code_race_1"
+          );
+          return { success: true, meta: { changes: 0 } };
+        };
+      }
+      return adapter;
+    }
+  }
+  const db = new RacingD1();
+  const env = { AUTH_DB: db, AUTH_JWT_SECRET: JWT_SECRET };
+  addCode(db, { id: "code_race_1", code: "SW-RACE-2345-6789" });
+  const res = await post(
+    "/auth/activate",
+    { code: "SW-RACE-2345-6789", email: EMAIL, deviceId: "device-race-1" },
+    env
+  );
+  assert.equal(res.status, 403);
+  assert.equal((await res.json()).error, "email_mismatch");
+  assert.equal(db.db.prepare("SELECT email_hash FROM activation_codes WHERE id = ?").get("code_race_1").email_hash,
+    await emailHash(env, "other@example.com"));
+});
+
 test("a network starts twenty trials a day; those it has go on, and others are not touched", async (t) => {
   assert.deepEqual(
-    ["203.0.113.7", "2001:0db8:1:2:3:4:5:6", "2001:db8:1:2::9", "2001:db8::1", "::1", "", null].map(networkOf),
-    ["203.0.113.7", "2001:db8:1:2", "2001:db8:1:2", "2001:db8:0:0", "0:0:0:0", "", ""]
+    ["203.0.113.7", "::ffff:203.0.113.7", "2001:0db8:1:2:3:4:5:6", "2001:db8:1:2::9", "2001:db8::1", "::1", "", null].map(networkOf),
+    ["203.0.113.7", "203.0.113.7", "2001:db8:1:2", "2001:db8:1:2", "2001:db8:0:0", "0:0:0:0", "", ""]
   );
   const db = new D1Mock();
   const env = { AUTH_DB: db, AUTH_JWT_SECRET: JWT_SECRET };
@@ -526,7 +605,11 @@ test("a network starts twenty trials a day; those it has go on, and others are n
   assert.equal(await ask(22), 200);
   await deleteSpentTokens(env, start + 2 * 86_400_000);
   assert.equal(db.db.prepare("SELECT COUNT(*) AS n FROM trial_claims").get().n, 1);
-  // Without the table (the migration is still to come) trials start all the same
+  // Without the table the network limit cannot be checked: fail closed instead of silently skipping it
   db.exec("DROP TABLE trial_claims");
-  assert.equal(await ask(23), 200);
+  const unavailable = await handleAuthRequest(new Request("https://api.example/auth/trial", {
+    method: "POST", headers: { "CF-Connecting-IP": "203.0.113.7" }, body: JSON.stringify({ deviceId: "device-23" }),
+  }), env);
+  assert.equal(unavailable.status, 503);
+  assert.equal((await unavailable.json()).error, "trial_limit_unavailable");
 });

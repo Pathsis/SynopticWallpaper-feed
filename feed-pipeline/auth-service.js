@@ -197,11 +197,19 @@ async function issueAccessToken(env, codeRow, deviceId, nowMs) {
 async function issueTokens(env, db, codeRow, deviceId, deviceHash, nowMs) {
   const refreshToken = randomToken(32);
   const refreshHash = await sha256Hex(refreshToken);
+  const refreshExpiresAt = codeRow.expires_at != null
+    ? Math.min(nowMs + REFRESH_TTL_SEC * 1000, codeRow.expires_at)
+    : nowMs + REFRESH_TTL_SEC * 1000;
+  // Only the newest refresh token of a device stays live
+  await db
+    .prepare("UPDATE refresh_tokens SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL")
+    .bind(nowMs, deviceId)
+    .run();
   await db
     .prepare(
       "INSERT INTO refresh_tokens (token_hash, device_id, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, NULL)"
     )
-    .bind(refreshHash, deviceId, nowMs, nowMs + REFRESH_TTL_SEC * 1000)
+    .bind(refreshHash, deviceId, nowMs, refreshExpiresAt)
     .run();
   const accessToken = await issueAccessToken(env, codeRow, deviceId, nowMs);
   return {
@@ -250,10 +258,17 @@ async function activate(request, env, nowMs = Date.now()) {
     throw new HttpError(403, "email_mismatch");
   }
   if (codeRow.email_hash == null) {
-    await db
+    const bound = await db
       .prepare("UPDATE activation_codes SET email_hash = ? WHERE id = ? AND email_hash IS NULL")
       .bind(eHash, codeRow.id)
       .run();
+    if (Number(bound?.meta?.changes ?? 0) !== 1) {
+      const fresh = await db
+        .prepare("SELECT email_hash FROM activation_codes WHERE id = ?")
+        .bind(codeRow.id)
+        .first();
+      if (!fresh || fresh.email_hash !== eHash) throw new HttpError(403, "email_mismatch");
+    }
     codeRow.email_hash = eHash;
   }
   // Duration-based licenses (e.g. 14 days) start counting from the first activation, not issuance.
@@ -346,13 +361,17 @@ async function activate(request, env, nowMs = Date.now()) {
 const DAY_MS = 86_400_000;
 /** What a trial lasts once the terrain is there, and how long it waits for that at most. */
 const TRIAL_DAYS = 3;
-const TRIAL_WAIT_DAYS = 7;
+const TRIAL_WAIT_DAYS = 1;
+/** A trial left without `begin` starts counting by itself once the first access token has run out. */
+const TRIAL_AUTO_BEGIN_MS = 30 * 60 * 1000;
 /** New trials from one network a day: many phones share the address of a mobile network, a script asks for more. */
 const TRIALS_PER_NETWORK = 20;
 
 /** The network a request comes from: an IPv4 address, or the /64 that one IPv6 customer has. */
 export function networkOf(address) {
   const ip = String(address || "").trim().toLowerCase();
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(ip);
+  if (mapped) return mapped[1];
   if (!ip.includes(":")) return ip;
   const [head, tail] = ip.split("::");
   const left = head ? head.split(":") : [];
@@ -372,9 +391,8 @@ async function countTrial(request, env, db, nowMs) {
        ON CONFLICT (day, net_hash) DO UPDATE SET claims = claims + 1 RETURNING claims`
     ).bind(day, netHash).first();
   } catch (error) {
-    // The limit is not worth a trial that cannot be started
     console.error("counting trials failed", error?.message || error);
-    return;
+    throw new HttpError(503, "trial_limit_unavailable");
   }
   if (Number(row?.claims) > TRIALS_PER_NETWORK) throw new HttpError(429, "trial_limit");
 }
@@ -410,7 +428,8 @@ async function trial(request, env, nowMs = Date.now()) {
   const row = await db.prepare("SELECT id, plan, expires_at, revoked_at, created_at FROM activation_codes WHERE id = ?").bind(codeId).first();
   if (!row || row.revoked_at != null || row.expires_at <= nowMs) throw new HttpError(403, "trial_used");
   const tokens = await issueTokens(env, db, row, trialDeviceId, deviceHash, nowMs);
-  const begun = row.expires_at < row.created_at + (TRIAL_WAIT_DAYS + TRIAL_DAYS) * DAY_MS;
+  const begun = body.begin === true || nowMs >= row.created_at + TRIAL_WAIT_DAYS * DAY_MS ||
+    row.expires_at < row.created_at + (TRIAL_WAIT_DAYS + TRIAL_DAYS) * DAY_MS;
   return jsonResponse({ ...tokens, trial: true, trialBegun: begun }, 200);
 }
 
@@ -448,7 +467,8 @@ async function refresh(request, env, nowMs = Date.now()) {
     .prepare(
       `SELECT rt.token_hash, rt.revoked_at AS rt_revoked_at, rt.expires_at AS rt_expires_at,
               d.id AS device_id, d.device_hash, d.revoked_at AS device_revoked_at,
-              c.id AS code_id, c.plan, c.expires_at AS code_expires_at, c.revoked_at AS code_revoked_at
+              c.id AS code_id, c.plan, c.expires_at AS code_expires_at, c.revoked_at AS code_revoked_at,
+              c.created_at AS code_created_at, c.note AS code_note
          FROM refresh_tokens rt
          JOIN devices d ON d.id = rt.device_id
          JOIN activation_codes c ON c.id = d.code_id
@@ -468,10 +488,21 @@ async function refresh(request, env, nowMs = Date.now()) {
     throw new HttpError(401, "invalid_refresh");
   }
 
-  const codeRow = { id: row.code_id, plan: row.plan || "pro", expires_at: row.code_expires_at };
+  const isTrial = String(row.code_id || "").startsWith("trial_") || row.code_note === "trial";
+  let codeExpiresAt = row.code_expires_at;
+  if (isTrial && row.code_created_at != null && nowMs >= Number(row.code_created_at) + TRIAL_AUTO_BEGIN_MS) {
+    const autoExpiry = nowMs + TRIAL_DAYS * DAY_MS;
+    await db.prepare("UPDATE activation_codes SET expires_at = MIN(expires_at, ?) WHERE id = ? AND expires_at > ?")
+      .bind(autoExpiry, row.code_id, nowMs).run();
+    codeExpiresAt = codeExpiresAt == null ? autoExpiry : Math.min(Number(codeExpiresAt), autoExpiry);
+  }
+  const codeRow = { id: row.code_id, plan: row.plan || "pro", expires_at: codeExpiresAt };
   const nextRefreshToken = randomToken(32);
   const refreshHash = await sha256Hex(nextRefreshToken);
   const accessToken = await issueAccessToken(env, codeRow, row.device_id, nowMs);
+  const refreshExpiresAt = codeExpiresAt != null
+    ? Math.min(nowMs + REFRESH_TTL_SEC * 1000, Number(codeExpiresAt))
+    : nowMs + REFRESH_TTL_SEC * 1000;
   const tokens = {
     accessToken,
     refreshToken: nextRefreshToken,
@@ -484,7 +515,7 @@ async function refresh(request, env, nowMs = Date.now()) {
       .bind(nowMs, tokenHash),
     db.prepare(
       "INSERT INTO refresh_tokens (token_hash, device_id, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, NULL)"
-    ).bind(refreshHash, row.device_id, nowMs, nowMs + REFRESH_TTL_SEC * 1000),
+    ).bind(refreshHash, row.device_id, nowMs, refreshExpiresAt),
     db.prepare("UPDATE devices SET last_seen_at = ? WHERE id = ?").bind(nowMs, row.device_id),
   ];
   if (typeof db.batch === "function") {
