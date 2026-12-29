@@ -27,7 +27,7 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
 | 路由 | 说明 |
 | :--- | :--- |
 | `GET /auth/health` | 返回 `{ok:true, service:"synoptic-auth"}` |
-| `POST /auth/trial` | `{deviceId, deviceName?, begin?}` → 每台设备一次的 3 天 Pro 试用（`activation_codes` 中 `id=trial_<设备哈希>`、`note=trial`，不能用激活码兑换）。3D 地形下载完后 App 发 `begin:true` 才开始计时；等待期 1 天，且 access token 首次到期后（30 分钟）刷新时服务端也会自动开始计时并收敛为 3 天；重复请求不会延长；用完返回 403 `trial_used`；同一网络（IPv4 或 IPv6 /64）每天最多 20 台新设备，超过返回 429 `trial_limit`，只存每日变化的带密钥哈希，两天后删除 |
+| `POST /auth/trial` | `{deviceId, deviceName?}` → 每台设备一次的 3 天 Pro 试用（`activation_codes` 中 `id=trial_<设备哈希>`、`note=trial`，不能用激活码兑换）。**点击/首次请求即写入 `expires_at = now + 3 天` 并开始计时**；重复请求（含旧客户端可能传入的 `begin` 字段）不会延长，响应固定带 `trial:true, trialBegun:true` 以兼容 2.3.23–2.3.28；用完返回 403 `trial_used`；同一网络（IPv4 或 IPv6 /64）每天最多 20 台新设备，超过返回 429 `trial_limit`，只存每日变化的带密钥哈希，两天后删除 |
 | `POST /auth/guest` | `{deviceId}` → 免登录免费 2D 用 guest JWT（`plan=free`，12h，不写 D1） |
 | `POST /auth/activate` | `{code, email, deviceId, deviceName?, allowRebind?}` → 校验激活码哈希、预绑定邮箱哈希、有效期、一机一码自动换绑（24h 冷却），返回 `accessToken`、`refreshToken`、`accessExpiresAt`、`plan`、`licenseExpiresAt`；`allowRebind:false`（静默恢复，默认 `true` 兼容旧客户端）在设备已被淘汰/新设备撞上限时只返回 `403 device_revoked`，绝不反踢当前活跃设备 |
 | `POST /auth/refresh` | `{refreshToken, deviceId}` → 轮换 refresh token 并返回新令牌；重放旧 token、设备不匹配、吊销/过期返回 401 |

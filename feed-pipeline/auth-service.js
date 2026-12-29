@@ -359,11 +359,8 @@ async function activate(request, env, nowMs = Date.now()) {
 }
 
 const DAY_MS = 86_400_000;
-/** What a trial lasts once the terrain is there, and how long it waits for that at most. */
+/** What a trial lasts from the moment it is asked for. */
 const TRIAL_DAYS = 3;
-const TRIAL_WAIT_DAYS = 1;
-/** A trial left without `begin` starts counting by itself once the first access token has run out. */
-const TRIAL_AUTO_BEGIN_MS = 30 * 60 * 1000;
 /** New trials from one network a day: many phones share the address of a mobile network, a script asks for more. */
 const TRIALS_PER_NETWORK = 20;
 
@@ -398,9 +395,9 @@ async function countTrial(request, env, db, nowMs) {
 }
 
 /**
- * One free Pro trial per device: a license like any other, that no code can redeem. Its days are counted from
- * the first `begin`, which the app sends when the 3D terrain has arrived; without it, it ends after the days
- * of waiting and those of the trial. Asking again (the app was installed anew) goes on with the same trial.
+ * One free Pro trial per device: a license like any other, that no code can redeem. Its three days start
+ * when it is first asked for and asking again (also after the app was installed anew) never extends it.
+ * Older clients still send `begin`; that field is ignored and `trialBegun` is always true.
  */
 async function trial(request, env, nowMs = Date.now()) {
   const db = requireConfig(env);
@@ -416,21 +413,14 @@ async function trial(request, env, nowMs = Date.now()) {
   await db.prepare(
     `INSERT OR IGNORE INTO activation_codes (id, code_hash, plan, max_devices, expires_at, license_days, note, created_at)
      VALUES (?, ?, 'pro', 1, ?, ?, 'trial', ?)`
-  ).bind(codeId, `trial:${deviceHash}`, nowMs + (TRIAL_WAIT_DAYS + TRIAL_DAYS) * DAY_MS, TRIAL_DAYS, nowMs).run();
+  ).bind(codeId, `trial:${deviceHash}`, nowMs + TRIAL_DAYS * DAY_MS, TRIAL_DAYS, nowMs).run();
   await db.prepare(
     "INSERT OR IGNORE INTO devices (id, code_id, device_hash, device_name, bound_at, last_seen_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, NULL)"
   ).bind(trialDeviceId, codeId, deviceHash, deviceName, nowMs, nowMs).run();
-  if (body.begin === true) {
-    // Never later than it was: asking again gives no more days
-    await db.prepare("UPDATE activation_codes SET expires_at = MIN(expires_at, ?) WHERE id = ? AND expires_at > ?")
-      .bind(nowMs + TRIAL_DAYS * DAY_MS, codeId, nowMs).run();
-  }
   const row = await db.prepare("SELECT id, plan, expires_at, revoked_at, created_at FROM activation_codes WHERE id = ?").bind(codeId).first();
   if (!row || row.revoked_at != null || row.expires_at <= nowMs) throw new HttpError(403, "trial_used");
   const tokens = await issueTokens(env, db, row, trialDeviceId, deviceHash, nowMs);
-  const begun = body.begin === true || nowMs >= row.created_at + TRIAL_WAIT_DAYS * DAY_MS ||
-    row.expires_at < row.created_at + (TRIAL_WAIT_DAYS + TRIAL_DAYS) * DAY_MS;
-  return jsonResponse({ ...tokens, trial: true, trialBegun: begun }, 200);
+  return jsonResponse({ ...tokens, trial: true, trialBegun: true }, 200);
 }
 
 async function guest(request, env, nowMs = Date.now()) {
@@ -467,8 +457,7 @@ async function refresh(request, env, nowMs = Date.now()) {
     .prepare(
       `SELECT rt.token_hash, rt.revoked_at AS rt_revoked_at, rt.expires_at AS rt_expires_at,
               d.id AS device_id, d.device_hash, d.revoked_at AS device_revoked_at,
-              c.id AS code_id, c.plan, c.expires_at AS code_expires_at, c.revoked_at AS code_revoked_at,
-              c.created_at AS code_created_at, c.note AS code_note
+              c.id AS code_id, c.plan, c.expires_at AS code_expires_at, c.revoked_at AS code_revoked_at
          FROM refresh_tokens rt
          JOIN devices d ON d.id = rt.device_id
          JOIN activation_codes c ON c.id = d.code_id
@@ -488,20 +477,12 @@ async function refresh(request, env, nowMs = Date.now()) {
     throw new HttpError(401, "invalid_refresh");
   }
 
-  const isTrial = String(row.code_id || "").startsWith("trial_") || row.code_note === "trial";
-  let codeExpiresAt = row.code_expires_at;
-  if (isTrial && row.code_created_at != null && nowMs >= Number(row.code_created_at) + TRIAL_AUTO_BEGIN_MS) {
-    const autoExpiry = nowMs + TRIAL_DAYS * DAY_MS;
-    await db.prepare("UPDATE activation_codes SET expires_at = MIN(expires_at, ?) WHERE id = ? AND expires_at > ?")
-      .bind(autoExpiry, row.code_id, nowMs).run();
-    codeExpiresAt = codeExpiresAt == null ? autoExpiry : Math.min(Number(codeExpiresAt), autoExpiry);
-  }
-  const codeRow = { id: row.code_id, plan: row.plan || "pro", expires_at: codeExpiresAt };
+  const codeRow = { id: row.code_id, plan: row.plan || "pro", expires_at: row.code_expires_at };
   const nextRefreshToken = randomToken(32);
   const refreshHash = await sha256Hex(nextRefreshToken);
   const accessToken = await issueAccessToken(env, codeRow, row.device_id, nowMs);
-  const refreshExpiresAt = codeExpiresAt != null
-    ? Math.min(nowMs + REFRESH_TTL_SEC * 1000, Number(codeExpiresAt))
+  const refreshExpiresAt = codeRow.expires_at != null
+    ? Math.min(nowMs + REFRESH_TTL_SEC * 1000, Number(codeRow.expires_at))
     : nowMs + REFRESH_TTL_SEC * 1000;
   const tokens = {
     accessToken,
