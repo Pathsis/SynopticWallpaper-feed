@@ -2,6 +2,7 @@
 
 planet_radar.py OUT PLANET_PACK writes OUT/planet/1/radar-{open,all}-<time>.syn and OUT/planet/radar.json. A cell of 0.05 degrees, from 75 N to 60 S and from 180 W on, is a byte:
 0 no radar sees it, DRY it is seen and dry, and above WET how much falls, on the scale of `wet` in the app's models.rs. The app shows the model's rain where nothing is seen.
+The list also names the pictures of the last two hours, for the film ("past", the oldest first; its third argument is the list of last time).
 RainViewer is only in "all": it can be taken out again by dropping that one.
 """
 from __future__ import annotations
@@ -28,6 +29,8 @@ NX, NY = 7200, 2700
 DRY, WET = 40, 60
 LEVELS = 26  # steps between the least and the most rain; more cannot be told apart
 OLD = 45 * 60
+PAST = 2 * 3600 + 600
+APART = 8 * 60  # at least so long from one picture of the film to the next
 
 LON = (np.arange(NX) + 0.5) * STEP - 180.0
 LAT = NORTH - (np.arange(NY) + 0.5) * STEP
@@ -156,6 +159,10 @@ def main() -> int:
         print(f"RainViewer: {type(e).__name__}: {e}")
         beneath = None
     made = {"version": 1, "made": clock, "west": -180, "north": NORTH, "step": STEP, "nx": NX, "ny": NY}
+    try:
+        last = json.loads(Path(sys.argv[3]).read_text()) if len(sys.argv) > 3 else {}
+    except (OSError, ValueError):
+        last = {}
     names = []
     for kind, base in (("open", None), ("all", beneath)):
         if kind == "all" and base is None or not parts and base is None:
@@ -172,6 +179,11 @@ def main() -> int:
         size = (out / name).stat().st_size
         print(f"{name}: {size // 1000} KB, seen {seen.mean():.1%}, rain on {(b > WET).mean():.2%}")
         made[kind] = {"file": name, "at": at, "bytes": size, "from": who + (["RainViewer"] if base else [])}
+        past = [p for p in (last.get(kind) or {}).get("past", []) if at - PAST <= p["at"] < at]
+        # One that was made in between, by hand or after a retry, is left out
+        if past and at - past[-1]["at"] < APART:
+            past.pop()
+        made[kind]["past"] = past + [{"file": name, "at": at, "bytes": size}]
         names.append(name)
     if not names:
         return 1
