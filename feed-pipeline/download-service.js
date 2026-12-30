@@ -13,6 +13,11 @@ import { getObject, objectResponse } from "./partial-content.js";
 export const DIRECT_APK_KEY = "synopticwallpaper-direct.apk";
 export const DIRECT_APK_FILENAME = "SynopticWallpaper-direct.apk";
 export const DIRECT_UPDATE_MANIFEST_KEY = "latest.json";
+/** The new app has its own package and list beside the old one's. */
+const PRODUCTS = {
+  direct: { apk: DIRECT_APK_KEY, filename: DIRECT_APK_FILENAME, manifest: DIRECT_UPDATE_MANIFEST_KEY },
+  planet: { apk: "planet/synoptic-planet.apk", filename: "SynopticPlanet.apk", manifest: "planet/latest.json" },
+};
 const TOKEN_CONTEXT = "download:v1:";
 const TOKEN_HEX_LEN = 32;
 
@@ -79,10 +84,10 @@ async function hasValidAppJwt(request, env) {
   return Boolean(await verifyAccessToken(token, secret));
 }
 
-function apkHeaders(obj) {
+function apkHeaders(obj, filename) {
   const headers = new Headers();
   headers.set("Content-Type", "application/vnd.android.package-archive");
-  headers.set("Content-Disposition", `attachment; filename="${DIRECT_APK_FILENAME}"`);
+  headers.set("Content-Disposition", `attachment; filename="${filename}"`);
   headers.set("Cache-Control", "private, no-store");
   headers.set("X-Content-Type-Options", "nosniff");
   if (obj.httpEtag) headers.set("ETag", obj.httpEtag);
@@ -90,19 +95,19 @@ function apkHeaders(obj) {
   return headers;
 }
 
-async function serveCurrentApk(request, env) {
+async function serveCurrentApk(request, env, product = PRODUCTS.direct) {
   const bucket = env.DOWNLOAD_BUCKET;
   if (!bucket) return jsonResponse({ error: "download_not_configured" }, 503);
   let found;
   try {
     found = request.method === "HEAD"
-      ? { obj: await bucket.head(DIRECT_APK_KEY) }
-      : await getObject(bucket, DIRECT_APK_KEY, request);
+      ? { obj: await bucket.head(product.apk) }
+      : await getObject(bucket, product.apk, request);
   } catch {
     return jsonResponse({ error: "download_unavailable" }, 503);
   }
   if (!found.obj) return jsonResponse({ error: "apk_not_available" }, 404);
-  const headers = apkHeaders(found.obj);
+  const headers = apkHeaders(found.obj, product.filename);
   if (request.method === "HEAD") {
     headers.set("Accept-Ranges", "bytes");
     return new Response(null, { status: 200, headers });
@@ -114,7 +119,9 @@ export async function handleDownloadRequest(request, env) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
 
-  if (path === "/download/direct/latest.json") {
+  const asked = /^\/download\/(direct|planet)\/latest(\.json)?$/.exec(path);
+  const product = asked ? PRODUCTS[asked[1]] : null;
+  if (asked && asked[2]) {
     if (request.method !== "GET" && request.method !== "HEAD") {
       return jsonResponse({ error: "method_not_allowed" }, 405);
     }
@@ -131,7 +138,7 @@ export async function handleDownloadRequest(request, env) {
     if (!env.DOWNLOAD_BUCKET) return jsonResponse({ error: "download_not_configured" }, 503);
     let obj;
     try {
-      obj = await env.DOWNLOAD_BUCKET.get(DIRECT_UPDATE_MANIFEST_KEY);
+      obj = await env.DOWNLOAD_BUCKET.get(product.manifest);
     } catch {
       return jsonResponse({ error: "download_unavailable" }, 503);
     }
@@ -145,7 +152,7 @@ export async function handleDownloadRequest(request, env) {
     if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
       return jsonResponse({ error: "invalid_update_manifest" }, 502);
     }
-    if (!manifest.apkUrl) manifest.apkUrl = `${url.origin}/download/direct/latest`;
+    if (!manifest.apkUrl) manifest.apkUrl = `${url.origin}/download/${asked[1]}/latest`;
     return new Response(JSON.stringify(manifest), {
       status: 200,
       headers: {
@@ -156,7 +163,7 @@ export async function handleDownloadRequest(request, env) {
     });
   }
 
-  if (path === "/download/direct/latest") {
+  if (asked) {
     if (request.method !== "GET" && request.method !== "HEAD") {
       return jsonResponse({ error: "method_not_allowed" }, 405);
     }
@@ -170,7 +177,7 @@ export async function handleDownloadRequest(request, env) {
         },
       });
     }
-    return serveCurrentApk(request, env);
+    return serveCurrentApk(request, env, product);
   }
 
   if (path !== "/download/direct") return jsonResponse({ error: "not_found" }, 404);

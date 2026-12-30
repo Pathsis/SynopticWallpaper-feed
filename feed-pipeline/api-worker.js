@@ -19,6 +19,7 @@ import { deleteSpentTokens, handleAuthRequest, verifyAccessToken } from "./auth-
 import { handleAfdianRequest, reconcileAfdianOrders } from "./afdian-service.js";
 import { handleDownloadRequest } from "./download-service.js";
 import { getObject, objectResponse } from "./partial-content.js";
+import { hasLicence, isShortened, needsLicence, shortened } from "./planet-access.js";
 
 const API_VERSIONS = new Set(["v1", "v2"]);
 
@@ -243,7 +244,7 @@ export default {
     }
     // What is paid for is asked for by its key: the profile is only a part of the address, and any other
     // address of the same object (/v1/pro-assets/...) used to serve it to a free guest token.
-    if ((key.startsWith("pro-assets/") || key.startsWith("planet/pro/")) && !(auth.kind === "jwt" && auth.plan === "pro")) {
+    if (needsLicence(key) && !hasLicence(auth)) {
       return jsonResponse({ error: "pro_required" }, 403, version, { "WWW-Authenticate": 'Bearer realm="synoptic-pro"' });
     }
     // The feed's own books and programs are nobody's
@@ -261,6 +262,8 @@ export default {
       return jsonResponse({ error: "storage_not_configured" }, 503, version);
     }
 
+    // The new app's lists, without what the token would be refused anyway
+    const forFree = isShortened(key) && !hasLicence(auth);
     let storageKey = key;
     if (!key.startsWith("planet/") && (profile === "free" || (auth.kind === "jwt" && auth.plan === "free"))) {
       // Free 2D dataset lives under free2d/ when published; fall back to the current object
@@ -269,7 +272,7 @@ export default {
     }
     async function fetchObject(candidateKey) {
       // A manifest is put together below: always whole
-      if (isRegionManifestKey(candidateKey)) return { obj: await bucket.get(candidateKey) };
+      if (isRegionManifestKey(candidateKey) || forFree) return { obj: await bucket.get(candidateKey) };
       if (request.method === "HEAD") return { obj: await bucket.head(candidateKey) };
       return getObject(bucket, candidateKey, request);
     }
@@ -288,14 +291,14 @@ export default {
       return jsonResponse({ error: "not_found", key }, 404, version);
     }
 
-    if (isRegionManifestKey(key)) {
+    if (isRegionManifestKey(key) || forFree) {
       let parsed;
       try {
         parsed = JSON.parse(await obj.text());
       } catch {
         return jsonResponse({ error: "invalid_manifest", key }, 502, version);
       }
-      const cleaned = filterManifestForVersion(parsed, version);
+      const cleaned = forFree ? shortened(key, parsed) : filterManifestForVersion(parsed, version);
       const bodyText = JSON.stringify(cleaned);
       const etag = `"${await sha1Hex(bodyText)}"`;
       const headers = baseObjectHeaders(obj, key, request, version);

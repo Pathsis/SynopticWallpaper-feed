@@ -23,6 +23,18 @@ from pathlib import Path
 APK_KEY = "synopticwallpaper-direct.apk"
 MANIFEST_KEY = "latest.json"
 APK_URL = "https://api.synoptic.pathos.page/download/direct/latest"
+# The new app, Synoptic Planet, beside the former one (download-service.js)
+PLANET = ("planet/synoptic-planet.apk", "planet/latest.json", "https://api.synoptic.pathos.page/download/planet/latest")
+
+
+def own_keys_in(apk: Path) -> bool:
+    """Whether a package of the new app was built with its owner's keys (`-Pown`): such a one is never published."""
+    import zipfile
+    planet = Path(__file__).resolve().parents[2] / "SynopticPlanet/android/local.properties"
+    named = [line.split("=", 1)[1].strip() for line in planet.read_text().splitlines() if line.startswith("own.keys=")] if planet.exists() else []
+    values = [v.strip().encode() for f in named if Path(f).exists() for v in (x.split("=", 1)[1] for x in Path(f).read_text().splitlines() if "=" in x) if len(v.strip()) > 15]
+    with zipfile.ZipFile(apk) as z:
+        return any(v in z.read(n) for n in z.namelist() if n.endswith(".dex") for v in values)
 
 
 def run(cmd: list[str]) -> None:
@@ -44,11 +56,15 @@ def main(argv=None) -> int:
     parser.add_argument("--bucket", default="synoptic-downloads")
     parser.add_argument("--config", default="wrangler.toml")
     parser.add_argument("--manifest-only", action="store_true", help="update latest.json without re-uploading the APK")
+    parser.add_argument("--product", choices=["direct", "planet"], default="direct")
     args = parser.parse_args(argv)
+    apk_key, manifest_key, apk_url = PLANET if args.product == "planet" else (APK_KEY, MANIFEST_KEY, APK_URL)
 
     apk = args.apk.resolve()
     if not apk.is_file():
         parser.error(f"APK not found: {apk}")
+    if args.product == "planet" and own_keys_in(apk):
+        parser.error("this package carries its owner's keys; build it without -Pown")
     data = apk.read_bytes()
     sha = hashlib.sha256(data).hexdigest()
     manifest = {
@@ -58,11 +74,11 @@ def main(argv=None) -> int:
         "size": len(data),
         "notes": args.notes,
         "publishedAt": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
-        "apkUrl": APK_URL,
+        "apkUrl": apk_url,
     }
     if not args.manifest_only:
         run([
-            "wrangler", "r2", "object", "put", f"{args.bucket}/{APK_KEY}",
+            "wrangler", "r2", "object", "put", f"{args.bucket}/{apk_key}",
             f"--file={apk}", "--content-type=application/vnd.android.package-archive",
             "--remote", "-c", args.config,
         ])
@@ -70,7 +86,7 @@ def main(argv=None) -> int:
         manifest_path = Path(tmp) / MANIFEST_KEY
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         run([
-            "wrangler", "r2", "object", "put", f"{args.bucket}/{MANIFEST_KEY}",
+            "wrangler", "r2", "object", "put", f"{args.bucket}/{manifest_key}",
             f"--file={manifest_path}", "--content-type=application/json",
             "--remote", "-c", args.config,
         ])
