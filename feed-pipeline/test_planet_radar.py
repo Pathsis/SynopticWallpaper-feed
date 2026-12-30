@@ -21,6 +21,18 @@ class PlanetRadar(unittest.TestCase):
         self.assertEqual(s[0xFFAA00FF], 40)
         self.assertTrue(all(k & 0xFF for k in s))
 
+    def test_the_film_keeps_its_order_and_finds_its_gaps(self):
+        pic = lambda at: {"file": f"f{at}", "at": at, "bytes": 1, "from": []}
+        past: list = []
+        for at in (100000, 100600, 101200):
+            past = radar.with_new(past, pic(at), at)
+        self.assertEqual([p["at"] for p in past], [100000, 100600, 101200])
+        # A second one of nearly the same time takes the place of the first; old ones go
+        self.assertEqual([p["at"] for p in radar.with_new(past, pic(101300), 101300)], [100000, 100600, 101300])
+        self.assertEqual([p["at"] for p in radar.with_new(past, pic(108500), 108500)], [101200, 108500])
+        self.assertEqual(radar.gaps(past, 101200)[0], 99400)
+        self.assertEqual(len(radar.gaps([], 200000)), 12)
+
 
 if __name__ == "__main__":
     unittest.main()

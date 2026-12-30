@@ -2,7 +2,8 @@
 
 planet_radar.py OUT PLANET_PACK writes OUT/planet/1/radar-{open,all}-<time>.syn and OUT/planet/radar.json. A cell of 0.05 degrees, from 75 N to 60 S and from 180 W on, is a byte:
 0 no radar sees it, DRY it is seen and dry, and above WET how much falls, on the scale of `wet` in the app's models.rs. The app shows the model's rain where nothing is seen.
-The list also names the pictures of the last two hours, for the film ("past", the oldest first; its third argument is the list of last time).
+The list also names the pictures of the last two hours, for the film ("past", the oldest first; its third argument is the list of last time,
+its fourth how many missing ones to make up for).
 RainViewer is only in "all": it can be taken out again by dropping that one.
 """
 from __future__ import annotations
@@ -30,6 +31,7 @@ DRY, WET = 40, 60
 LEVELS = 26  # steps between the least and the most rain; more cannot be told apart
 OLD = 45 * 60
 PAST = 2 * 3600 + 600
+FILL = 4  # so many pictures the film lacks are made up for at each run
 APART = 8 * 60  # at least so long from one picture of the film to the next
 
 LON = (np.arange(NX) + 0.5) * STEP - 180.0
@@ -61,10 +63,10 @@ def mrms(now: datetime) -> tuple[int, np.ndarray, np.ndarray, slice, slice]:
     return at, rate(v).mean(axis=(1, 3)), seen, slice(r0, r0 + rows), slice(c0, c0 + cols)
 
 
-def dwd() -> tuple[int, np.ndarray, np.ndarray, slice, slice]:
+def dwd(before: int) -> tuple[int, np.ndarray, np.ndarray, slice, slice]:
     import h5py
     from pyproj import Transformer
-    at, name = feed.dwd_list_recent_tars(1)[-1]
+    at, name = [e for e in feed.dwd_list_recent_tars(60) if e[0] <= before][-1]
     with tarfile.open(fileobj=io.BytesIO(feed.http_get_bytes(f"{feed.DWD_RV_BASE}/{name}", timeout=40)), mode="r:*") as tf:
         raw = tf.extractfile(next(m for m in tf.getmembers() if m.name.endswith("_000-hd5"))).read()
     with h5py.File(io.BytesIO(raw), "r") as f:
@@ -99,9 +101,7 @@ def shades() -> dict[int, float]:
     return {k: sum(v) / len(v) for k, v in out.items() if k & 0xFF}
 
 
-def rainviewer(zoom: int = 4) -> tuple[int, np.ndarray, np.ndarray]:
-    meta = json.loads(feed.http_get_bytes(feed.RAINVIEWER_META, timeout=15).decode())
-    last = meta["radar"]["past"][-1]
+def rainviewer(meta: dict, last: dict, zoom: int = 4) -> tuple[int, np.ndarray, np.ndarray]:
     base, n = f"{meta['host']}{last['path']}/512", 1 << zoom
     get = lambda url: np.asarray(Image.open(io.BytesIO(feed.http_get_bytes(url, timeout=20))).convert("RGBA"))
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
@@ -136,13 +136,10 @@ def rainviewer(zoom: int = 4) -> tuple[int, np.ndarray, np.ndarray]:
     return int(last["time"]), mm, cover
 
 
-def main() -> int:
-    out, packer = Path(sys.argv[1]), sys.argv[2]
-    (out / "planet/1").mkdir(parents=True, exist_ok=True)
-    now = datetime.now(timezone.utc)
-    clock = int(time.time())
+def pictures(clock: int, meta: dict | None, frame: dict | None, out: Path, packer: str) -> dict[str, dict]:
+    """The one or two pictures of a time, packed: kind -> what the list says of it. `frame` is RainViewer's of that time."""
     parts, times, who = [], [], []
-    for name, get in (("MRMS", lambda: mrms(now)), ("DWD", dwd)):
+    for name, get in (("MRMS", lambda: mrms(datetime.fromtimestamp(clock, timezone.utc))), ("DWD", lambda: dwd(clock))):
         try:
             p = get()
             if clock - p[0] > OLD:
@@ -151,19 +148,15 @@ def main() -> int:
         except Exception as e:  # one of them may be missing
             print(f"{name}: {type(e).__name__}: {e}")
     beneath = None
-    try:
-        beneath = rainviewer()
-        if clock - beneath[0] > OLD:
-            raise RuntimeError("RainViewer's last picture is old")
-    except Exception as e:
-        print(f"RainViewer: {type(e).__name__}: {e}")
-        beneath = None
-    made = {"version": 1, "made": clock, "west": -180, "north": NORTH, "step": STEP, "nx": NX, "ny": NY}
-    try:
-        last = json.loads(Path(sys.argv[3]).read_text()) if len(sys.argv) > 3 else {}
-    except (OSError, ValueError):
-        last = {}
-    names = []
+    if meta and frame:
+        try:
+            beneath = rainviewer(meta, frame)
+            if clock - beneath[0] > OLD:
+                raise RuntimeError("RainViewer's last picture is old")
+        except Exception as e:
+            print(f"RainViewer: {type(e).__name__}: {e}")
+            beneath = None
+    made = {}
     for kind, base in (("open", None), ("all", beneath)):
         if kind == "all" and base is None or not parts and base is None:
             continue
@@ -179,16 +172,57 @@ def main() -> int:
         size = (out / name).stat().st_size
         print(f"{name}: {size // 1000} KB, seen {seen.mean():.1%}, rain on {(b > WET).mean():.2%}")
         made[kind] = {"file": name, "at": at, "bytes": size, "from": who + (["RainViewer"] if base else [])}
-        past = [p for p in (last.get(kind) or {}).get("past", []) if at - PAST <= p["at"] < at]
-        # One that was made in between, by hand or after a retry, is left out
-        if past and at - past[-1]["at"] < APART:
-            past.pop()
-        made[kind]["past"] = past + [{"file": name, "at": at, "bytes": size}]
-        names.append(name)
-    if not names:
+    return made
+
+
+def with_new(past: list[dict], new: dict, latest: int) -> list[dict]:
+    """The film's pictures with one more: in order, none older than PAST, and none so close to another that it would stutter."""
+    kept = [p for p in past if latest - PAST <= p["at"] <= latest and abs(p["at"] - new["at"]) >= APART]
+    return sorted(kept + [{k: new[k] for k in ("file", "at", "bytes")}], key=lambda p: p["at"])
+
+
+def gaps(past: list[dict], latest: int) -> list[int]:
+    """Times of which the film has no picture, the latest first."""
+    return [t for t in range(latest - 600, latest - PAST, -600) if all(abs(p["at"] - t) >= APART for p in past)]
+
+
+def main() -> int:
+    out, packer = Path(sys.argv[1]), sys.argv[2]
+    (out / "planet/1").mkdir(parents=True, exist_ok=True)
+    clock = int(time.time())
+    try:
+        last = json.loads(Path(sys.argv[3]).read_text()) if len(sys.argv) > 3 else {}
+    except (OSError, ValueError):
+        last = {}
+    try:
+        meta = json.loads(feed.http_get_bytes(feed.RAINVIEWER_META, timeout=15).decode())
+        frames = meta["radar"]["past"]
+    except Exception as e:
+        print(f"RainViewer: {type(e).__name__}: {e}")
+        meta, frames = None, []
+    now = pictures(clock, meta, frames[-1] if frames else None, out, packer)
+    if not now:
         return 1
+    names = [m["file"] for m in now.values()]
+    for kind, m in now.items():
+        m["past"] = with_new((last.get(kind) or {}).get("past", []), m, m["at"])
+    # What the film lacks, after a stop or at the very beginning, is made up for, a few at each run
+    longest = now.get("all") or now["open"]
+    missing = [] if len(sys.argv) > 4 and sys.argv[4] == "0" else gaps(longest["past"], longest["at"])[:int(sys.argv[4]) if len(sys.argv) > 4 else FILL]
+    for t in missing:
+        if time.time() - clock > 200:
+            break
+        frame = min(frames, key=lambda f: abs(f["time"] - t), default=None)
+        if frame and abs(frame["time"] - t) > 300:
+            frame = None
+        for kind, m in pictures(t, meta, frame, out, packer).items():
+            if kind in now and abs(m["at"] - t) < 600:
+                now[kind]["past"] = with_new(now[kind]["past"], m, now[kind]["at"])
+                names.append(m["file"])
+    made = {"version": 1, "made": clock, "west": -180, "north": NORTH, "step": STEP, "nx": NX, "ny": NY, **now}
     (out / "planet/radar.json").write_text(json.dumps(made, indent=1))
     (out / "new-radar.txt").write_text("".join(n + "\n" for n in names))
+    print("film:", {k: len(m["past"]) for k, m in now.items()})
     return 0
 
 
