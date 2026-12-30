@@ -10,13 +10,18 @@ const RADAR_AGE = HOUR;
 
 export const hasLicence = (auth) => auth.kind === "jwt" && auth.plan === "pro";
 
+/** What everybody may read, whole or shortened. */
+const LISTS = new Set(["planet/manifest.json", "planet/radar.json", "planet/lines.json"]);
+
 /** Whether an object needs a licence at this moment. */
 export function needsLicence(key, nowSec = Date.now() / 1000) {
   if (!key.startsWith("planet/")) return key.startsWith("pro-assets/");
   if (key.startsWith("planet/pro/") || key === "planet/fine.json") return true;
-  const file = /^planet\/1\/([^/]+)$/.exec(key)?.[1];
   // Lists are not refused but shortened
-  if (!file) return false;
+  if (LISTS.has(key)) return false;
+  const file = /^planet\/1\/([^/]+)$/.exec(key)?.[1];
+  // What is not known here is not given away: another version of the format, another folder, another list
+  if (!file) return true;
   const frame = /^(\d+)-[eg]\d+\.syn$/.exec(file);
   if (frame) return Number(frame[1]) < nowSec - FRAME_AGE;
   const radar = /^radar-(?:open|all)-(\d+)\.syn$/.exec(file);

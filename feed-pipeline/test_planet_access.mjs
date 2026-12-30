@@ -12,7 +12,7 @@ test("the present is free, the past and what is fine is not", () => {
   for (const key of [`planet/1/${at - 3 * H}-e5.syn`, `planet/1/${at + 6 * H}-g5.syn`, `planet/1/radar-all-${at - 600}.syn`, "planet/1/airports-1.gz", "planet/lines.json", "planet/manifest.json", "planet/radar.json"]) {
     assert.equal(needsLicence(key, at), false, key);
   }
-  for (const key of [`planet/1/${at - 6 * H}-e5.syn`, `planet/1/${at}-d5.syn`, `planet/1/radar-open-${at - 2 * H}.syn`, `planet/1/fine-${at}-5.syn`, "planet/fine.json", "planet/pro/files.json", "planet/1/something.syn", "pro-assets/x"]) {
+  for (const key of [`planet/1/${at - 6 * H}-e5.syn`, `planet/1/${at}-d5.syn`, `planet/1/radar-open-${at - 2 * H}.syn`, `planet/1/fine-${at}-5.syn`, "planet/fine.json", "planet/pro/files.json", "planet/1/something.syn", "pro-assets/x", "planet/2/1800000000-e5.syn", "planet/1/more/airports-1.gz", "planet/other.json", "planet/"]) {
     assert.equal(needsLicence(key, at), true, key);
   }
 });

@@ -27,10 +27,19 @@ jobs:
     steps:
       - name: Fetch the program and the last manifest
         run: |
+          # Only what is not there counts as nothing; where the store does not answer, the next run tries again and nothing is lost
+          last() {
+            for i in 1 2 3; do
+              if e=$(aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors "s3://$R2_BUCKET/$1" "$2" 2>&1); then return 0; fi
+              case "$e" in *"(404)"*) echo '{}' > "$2"; return 0;; esac
+              sleep 5
+            done
+            echo "$1: the store does not answer"; return 1
+          }
           aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors "s3://$R2_BUCKET/tools/planet-pack" planet-pack
           echo "$PACKER_SHA256  planet-pack" | sha256sum -c -
           chmod +x planet-pack
-          aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors "s3://$R2_BUCKET/planet/manifest.json" last.json || echo '{}' > last.json
+          last planet/manifest.json last.json
       - name: Fetch and pack what is new
         run: timeout 540 ./planet-pack out last.json
       - name: Publish, the manifest last

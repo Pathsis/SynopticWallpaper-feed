@@ -293,11 +293,17 @@ async function activate(request, env, nowMs = Date.now()) {
       throw new HttpError(429, "rebind_cooldown", codeRow.last_rebind_at + REBIND_COOLDOWN_MS);
     }
   }
-  async function recordRebind() {
-    await db
-      .prepare("UPDATE activation_codes SET last_rebind_at = ?, rebind_count = COALESCE(rebind_count, 0) + 1 WHERE id = ?")
-      .bind(nowMs, codeRow.id)
+  // Taken before anything is changed, and by one request only: of two devices that ask at the same moment the other one finds the code just moved.
+  async function claimRebind() {
+    assertRebindCooldown();
+    const claimed = await db
+      .prepare(
+        `UPDATE activation_codes SET last_rebind_at = ?, rebind_count = COALESCE(rebind_count, 0) + 1
+          WHERE id = ? AND (last_rebind_at IS NULL OR last_rebind_at <= ?)`
+      )
+      .bind(nowMs, codeRow.id, nowMs - REBIND_COOLDOWN_MS)
       .run();
+    if (Number(claimed?.meta?.changes ?? 0) !== 1) throw new HttpError(429, "rebind_cooldown", nowMs + REBIND_COOLDOWN_MS);
   }
 
   let device = await db
@@ -311,13 +317,12 @@ async function activate(request, env, nowMs = Date.now()) {
       // (allowRebind:false) must never kick the currently active device.
       if (!allowRebind) throw new HttpError(403, "device_revoked");
       if (maxDevices !== 1) throw new HttpError(403, "device_revoked");
-      assertRebindCooldown();
+      await claimRebind();
       const active = await db
         .prepare("SELECT id FROM devices WHERE code_id = ? AND revoked_at IS NULL")
         .bind(codeRow.id)
         .all();
       await revokeActiveDevices(active?.results || []);
-      await recordRebind();
       await db
         .prepare("UPDATE devices SET revoked_at = NULL, last_seen_at = ?, device_name = ? WHERE id = ?")
         .bind(nowMs, deviceName, device.id)
@@ -337,20 +342,22 @@ async function activate(request, env, nowMs = Date.now()) {
     if (activeDevices.length >= maxDevices) {
       if (!allowRebind) throw new HttpError(403, "device_revoked");
       if (maxDevices === 1 && activeDevices.length >= 1) {
-        assertRebindCooldown();
+        await claimRebind();
         await revokeActiveDevices(activeDevices);
-        await recordRebind();
       } else {
         throw new HttpError(403, "device_limit_reached");
       }
     }
     const newId = `dev_${crypto.randomUUID()}`;
-    await db
+    // Counted once more in the same statement: another device may have come in since
+    const added = await db
       .prepare(
-        "INSERT INTO devices (id, code_id, device_hash, device_name, bound_at, last_seen_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, NULL)"
+        `INSERT INTO devices (id, code_id, device_hash, device_name, bound_at, last_seen_at, revoked_at)
+         SELECT ?, ?, ?, ?, ?, ?, NULL WHERE (SELECT COUNT(*) FROM devices WHERE code_id = ? AND revoked_at IS NULL) < ?`
       )
-      .bind(newId, codeRow.id, deviceHash, deviceName, nowMs, nowMs)
+      .bind(newId, codeRow.id, deviceHash, deviceName, nowMs, nowMs, codeRow.id, maxDevices)
       .run();
+    if (Number(added?.meta?.changes ?? 0) !== 1) throw new HttpError(403, "device_limit_reached");
     device = { id: newId };
   }
 
@@ -501,7 +508,12 @@ async function refresh(request, env, nowMs = Date.now()) {
   ];
   if (typeof db.batch === "function") {
     // Atomic rotation: either the old token is revoked and the new one stored, or neither changes.
-    await db.batch(statements);
+    const done = await db.batch(statements);
+    // Somebody else has just used the same token: only one of the two may live on
+    if (Number(done?.[0]?.meta?.changes ?? 0) !== 1) {
+      await db.prepare("UPDATE refresh_tokens SET revoked_at = ? WHERE token_hash = ?").bind(nowMs, refreshHash).run();
+      throw new HttpError(401, "invalid_refresh");
+    }
   } else {
     for (const statement of statements) await statement.run();
   }

@@ -27,14 +27,38 @@ APK_URL = "https://api.synoptic.pathos.page/download/direct/latest"
 PLANET = ("planet/synoptic-planet.apk", "planet/latest.json", "https://api.synoptic.pathos.page/download/planet/latest")
 
 
-def own_keys_in(apk: Path) -> bool:
-    """Whether a package of the new app was built with its owner's keys (`-Pown`): such a one is never published."""
+# Who signs the new app: the key of the former one
+SIGNER = "72110188c1864677cacf4b0e907bf3fb5948bce581ce56575e633ac4a996e3ca"
+
+
+def wrong_with(apk: Path, code: int, name: str) -> str | None:
+    """Why a package of the new app is not to be published; what cannot be found out counts as wrong."""
+    import os
+    import re
     import zipfile
-    planet = Path(__file__).resolve().parents[2] / "SynopticPlanet/android/local.properties"
-    named = [line.split("=", 1)[1].strip() for line in planet.read_text().splitlines() if line.startswith("own.keys=")] if planet.exists() else []
-    values = [v.strip().encode() for f in named if Path(f).exists() for v in (x.split("=", 1)[1] for x in Path(f).read_text().splitlines() if "=" in x) if len(v.strip()) > 15]
     with zipfile.ZipFile(apk) as z:
-        return any(v in z.read(n) for n in z.namelist() if n.endswith(".dex") for v in values)
+        code_files = b"".join(z.read(n) for n in z.namelist() if n.endswith(".dex"))
+        core = b"".join(z.read(n) for n in z.namelist() if n.endswith("libsynoptic_planet.so"))
+    # So the keys of a package for its owner only are written in it (build type `own`)
+    if b"qweather=" in code_files or b"qweather_host=" in code_files:
+        return "it carries its owner's keys: publish app-release.apk, not app-own.apk"
+    if b"https://api.synoptic.pathos.page" not in core:
+        return "it speaks to another server"
+    sdk = Path(os.environ.get("ANDROID_HOME") or Path.home() / "Library/Android/sdk") / "build-tools"
+    tools = sorted((d for d in sdk.glob("*") if (d / "aapt2").exists() and (d / "apksigner").exists()), key=lambda d: [int(x) for x in re.findall(r"\d+", d.name)])
+    if not tools:
+        return "aapt2 and apksigner are not there to look into it"
+    ask = lambda *cmd: subprocess.run([str(c) for c in cmd], text=True, capture_output=True, check=True).stdout
+    try:
+        said = re.search(r"package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'", ask(tools[-1] / "aapt2", "dump", "badging", apk))
+        signers = re.findall(r"certificate SHA-256 digest: ([0-9a-f]{64})", ask(tools[-1] / "apksigner", "verify", "--print-certs", apk))
+    except subprocess.CalledProcessError as e:
+        return f"it cannot be read: {e.stderr.strip()[:200]}"
+    if not said or said.groups() != ("page.pathos.synoptic.planet", str(code), name):
+        return f"it is {said.groups() if said else 'nothing known'}, not version {name} ({code})"
+    if set(signers) != {SIGNER}:
+        return "it is signed by somebody else"
+    return None
 
 
 def run(cmd: list[str]) -> None:
@@ -63,8 +87,8 @@ def main(argv=None) -> int:
     apk = args.apk.resolve()
     if not apk.is_file():
         parser.error(f"APK not found: {apk}")
-    if args.product == "planet" and own_keys_in(apk):
-        parser.error("this package carries its owner's keys; build it without -Pown")
+    if args.product == "planet" and (why := wrong_with(apk, args.version_code, args.version_name)):
+        parser.error(why)
     data = apk.read_bytes()
     sha = hashlib.sha256(data).hexdigest()
     manifest = {

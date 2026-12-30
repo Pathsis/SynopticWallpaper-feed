@@ -54,7 +54,7 @@ class D1Mock {
   }
 
   async batch(statements) {
-    return statements.map((adapter) => adapter.dbStatement.run(...adapter.values));
+    return statements.map((adapter) => ({ success: true, meta: { changes: Number(adapter.dbStatement.run(...adapter.values).changes) } }));
   }
 
   exec(sql, ...params) {
@@ -430,6 +430,51 @@ test("allowRebind:true lets an evicted old device return after the 24h cooldown 
   assert.equal(bRefresh.status, 401);
   const row = env.AUTH_DB.db.prepare("SELECT rebind_count FROM activation_codes WHERE id = ?").get("code_test_1");
   assert.equal(row.rebind_count, 2);
+});
+
+/** Holds back every answer to a SELECT until as many requests have asked, so that all go on from what was true before. */
+function together(db, count, matches) {
+  const prepare = db.prepare.bind(db);
+  let waiting = [];
+  db.prepare = (sql) => {
+    const s = prepare(sql);
+    if (!matches.test(sql)) return s;
+    for (const how of ["first", "all"]) {
+      const plain = s[how].bind(s);
+      s[how] = async () => {
+        const answer = await plain();
+        await new Promise((go) => { waiting.push(go); if (waiting.length === count) { waiting.forEach((f) => f()); waiting = []; } });
+        return answer;
+      };
+    }
+    return s;
+  };
+  return () => { db.prepare = prepare; };
+}
+
+test("of two requests with one refresh token at the same moment only one gets a new one", async () => {
+  const env = authEnv();
+  addCode(env.AUTH_DB);
+  const first = await (await post("/auth/activate", { code: CODE, email: EMAIL, deviceId: "device-aaaaaaaa" }, env)).json();
+  const again = together(env.AUTH_DB, 2, /FROM refresh_tokens rt/);
+  const both = await Promise.all([1, 2].map(() => post("/auth/refresh", { refreshToken: first.refreshToken, deviceId: "device-aaaaaaaa" }, env)));
+  again();
+  assert.deepEqual(both.map((r) => r.status).sort(), [200, 401]);
+  assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM refresh_tokens WHERE revoked_at IS NULL").get().n, 1);
+});
+
+test("a code for one device takes one of two that come at the same moment, new or in place of another", async () => {
+  for (const before of [false, true]) {
+    const env = authEnv();
+    addCode(env.AUTH_DB, { maxDevices: 1 });
+    if (before) assert.equal((await post("/auth/activate", { code: CODE, email: EMAIL, deviceId: "device-00000000" }, env)).status, 200);
+    env.AUTH_DB.exec("UPDATE activation_codes SET email_hash = ?", await emailHash(env, EMAIL));
+    const again = together(env.AUTH_DB, 2, /SELECT id FROM devices WHERE code_id = \? AND revoked_at IS NULL/);
+    const both = await Promise.all(["device-bbbbbbbb", "device-cccccccc"].map((deviceId) => post("/auth/activate", { code: CODE, email: EMAIL, deviceId }, env)));
+    again();
+    assert.equal(both.filter((r) => r.status === 200).length, 1);
+    assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM devices WHERE revoked_at IS NULL").get().n, 1);
+  }
 });
 
 test("used refresh tokens are deleted after a week, once a day; live ones stay", async () => {

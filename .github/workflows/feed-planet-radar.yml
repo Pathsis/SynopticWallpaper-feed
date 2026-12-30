@@ -14,7 +14,7 @@ concurrency:
 jobs:
   pack:
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 10
     env:
       PACKER_SHA256: f1b60ac0480148541cfd67995b2073864f922b8353cf90c8b47c9da8de426c5d
       AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -39,12 +39,36 @@ jobs:
           chmod +x planet-pack
       - name: Put the radars together
         run: |
-          aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors "s3://$R2_BUCKET/planet/radar.json" last-radar.json || true
+          # Only what is not there counts as nothing; where the store does not answer, the next run tries again and nothing is lost
+          last() {
+            for i in 1 2 3; do
+              if e=$(aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors "s3://$R2_BUCKET/$1" "$2" 2>&1); then return 0; fi
+              case "$e" in *"(404)"*) echo '{}' > "$2"; return 0;; esac
+              sleep 5
+            done
+            echo "$1: the store does not answer"; return 1
+          }
+          last planet/radar.json last-radar.json
           timeout 300 python3 feed-pipeline/planet_radar.py out "$PWD/planet-pack" last-radar.json
+      - name: Publish the radars, the list last
+        run: |
+          while read -r f; do
+            aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/octet-stream "out/$f" "s3://$R2_BUCKET/$f"
+          done < out/new-radar.txt
+          aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/json out/planet/radar.json "s3://$R2_BUCKET/planet/radar.json"
       - name: Finer temperatures of the USA, every hour
         continue-on-error: true
         run: |
-          aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors "s3://$R2_BUCKET/planet/fine.json" last-fine.json || true
+          # Only what is not there counts as nothing; where the store does not answer, the next run tries again and nothing is lost
+          last() {
+            for i in 1 2 3; do
+              if e=$(aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors "s3://$R2_BUCKET/$1" "$2" 2>&1); then return 0; fi
+              case "$e" in *"(404)"*) echo '{}' > "$2"; return 0;; esac
+              sleep 5
+            done
+            echo "$1: the store does not answer"; return 1
+          }
+          last planet/fine.json last-fine.json
           timeout 100 python3 feed-pipeline/planet_hrrr.py out "$PWD/planet-pack" last-fine.json
           if [ -f out/planet/fine.json ]; then
             while read -r f; do
@@ -55,14 +79,17 @@ jobs:
       - name: Lines of cooling and stationary fronts, when there is a newer run
         continue-on-error: true
         run: |
-          aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors "s3://$R2_BUCKET/planet/lines.json" last-lines.json || true
+          # Only what is not there counts as nothing; where the store does not answer, the next run tries again and nothing is lost
+          last() {
+            for i in 1 2 3; do
+              if e=$(aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors "s3://$R2_BUCKET/$1" "$2" 2>&1); then return 0; fi
+              case "$e" in *"(404)"*) echo '{}' > "$2"; return 0;; esac
+              sleep 5
+            done
+            echo "$1: the store does not answer"; return 1
+          }
+          last planet/lines.json last-lines.json
           timeout 150 python3 feed-pipeline/planet_lines.py out last-lines.json
           if [ -f out/planet/lines.json ]; then
             aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/json out/planet/lines.json "s3://$R2_BUCKET/planet/lines.json"
           fi
-      - name: Publish, the list last
-        run: |
-          while read -r f; do
-            aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/octet-stream "out/$f" "s3://$R2_BUCKET/$f"
-          done < out/new-radar.txt
-          aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/json out/planet/radar.json "s3://$R2_BUCKET/planet/radar.json"
