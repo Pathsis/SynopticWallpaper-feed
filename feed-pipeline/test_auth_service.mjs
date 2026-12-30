@@ -655,3 +655,19 @@ test("a network starts twenty trials a day; those it has go on, and others are n
   assert.equal(unavailable.status, 503);
   assert.equal((await unavailable.json()).error, "trial_limit_unavailable");
 });
+
+test("the open doors have a limit for each network; the weather has none, and a silent limit keeps nobody out", async () => {
+  const asked = [];
+  const limited = (allow) => ({ ...authEnv(), DOOR_LIMIT: { limit: async ({ key }) => { asked.push(key); if (allow === null) throw new Error("down"); return { success: allow }; } } });
+  const go = (path, method, env, ip) => worker.fetch(new Request(`https://api.example${path}`, { method, headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip }, body: method === "POST" ? JSON.stringify({ deviceId: "device-aaaaaaaa" }) : undefined }), env, {});
+  for (const path of ["/auth/guest", "/auth/trial", "/auth/activate", "/auth/refresh", "/afdian/webhook"]) {
+    const r = await go(path, "POST", limited(false), "203.0.113.7");
+    assert.deepEqual([r.status, (await r.json()).error, r.headers.get("Retry-After")], [429, "too_many_requests", "60"], path);
+  }
+  assert.equal((await go("/auth/guest", "POST", limited(true), "2001:db8:1:2:3:4:5:6")).status, 200);
+  assert.equal((await go("/auth/guest", "POST", limited(null), "203.0.113.7")).status, 200);
+  assert.deepEqual([asked[0], asked.at(-2)], ["203.0.113.7", "2001:db8:1:2"]);
+  const before = asked.length;
+  assert.equal((await go("/v1/health", "GET", limited(false), "203.0.113.7")).status, 200);
+  assert.equal(asked.length, before);
+});

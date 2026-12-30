@@ -15,7 +15,7 @@
 //   wrangler deploy -c wrangler.toml
 //   wrangler secret put FEED_API_TOKEN -c wrangler.toml
 
-import { deleteSpentTokens, handleAuthRequest, verifyAccessToken } from "./auth-service.js";
+import { deleteSpentTokens, handleAuthRequest, networkOf, verifyAccessToken } from "./auth-service.js";
 import { handleAfdianRequest, reconcileAfdianOrders } from "./afdian-service.js";
 import { handleDownloadRequest } from "./download-service.js";
 import { getObject, objectResponse } from "./partial-content.js";
@@ -153,11 +153,27 @@ function baseObjectHeaders(obj, key, request, version) {
   return headers;
 }
 
+/** Where the limit itself does not answer, nobody is kept out. */
+async function withinLimit(request, env) {
+  if (!env.DOOR_LIMIT) return true;
+  try {
+    return (await env.DOOR_LIMIT.limit({ key: networkOf(request.headers.get("CF-Connecting-IP")) || "unknown" })).success !== false;
+  } catch (error) {
+    console.error("the limit does not answer", error?.message || error);
+    return true;
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     // The whole Earth in one piece, for the new app: /planet/... is the object of that name, without versions or regions in the address
     const path = url.pathname.startsWith("/planet/") ? `/v2${url.pathname}` : url.pathname;
+
+    // What anybody may ask without a token writes to the books or asks others in turn: not without end
+    if (request.method === "POST" && /^\/(auth|afdian)\//.test(path) && !(await withinLimit(request, env))) {
+      return jsonResponse({ error: "too_many_requests" }, 429, "v1", { "Retry-After": "60" });
+    }
 
     if (path === "/auth" || path.startsWith("/auth/")) {
       return handleAuthRequest(request, env);

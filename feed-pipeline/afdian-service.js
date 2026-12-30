@@ -685,6 +685,9 @@ export async function handleAfdianRequest(request, env) {
     return jsonResponse({ ec: 200, em: "" }, 200);
   }
 
+  // Nothing is asked of the shop that cannot be a number of its orders
+  if (!/^[0-9A-Za-z_-]{6,64}$/.test(String(payloadOrder.out_trade_no || ""))) return jsonResponse({ ec: 400, em: "invalid_order" }, 400);
+
   const signatureValid = await verifyAfdianWebhookSignature(env, payload);
   let order = payloadOrder;
   // The webhook signature only covers out_trade_no/user_id/plan_id/total_amount; re-fetch the
