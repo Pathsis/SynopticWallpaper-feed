@@ -39,6 +39,14 @@ jobs:
           chmod +x planet-pack
       - name: Put the radars together
         run: timeout 300 python3 feed-pipeline/planet_radar.py out "$PWD/planet-pack"
+      - name: Lines of cooling and stationary fronts, when there is a newer run
+        continue-on-error: true
+        run: |
+          aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors "s3://$R2_BUCKET/planet/lines.json" last-lines.json || true
+          timeout 150 python3 feed-pipeline/planet_lines.py out last-lines.json
+          if [ -f out/planet/lines.json ]; then
+            aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/json out/planet/lines.json "s3://$R2_BUCKET/planet/lines.json"
+          fi
       - name: Publish, the list last
         run: |
           while read -r f; do

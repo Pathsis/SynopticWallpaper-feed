@@ -171,3 +171,5 @@ airports' reports. Dispatched by `synoptic-feed-cron` five minutes past every qu
 `planet/1/radar-all-<time>.syn` with RainViewer beneath them, both named in `planet/radar.json`. RainViewer's one colour scale is turned back into strengths by `rainviewer_colors.csv` (its
 published table); if more than 1 % of the pixels are of other colours its picture is left out. To take RainViewer out, drop the "all" picture.
 `planet/manifest.json` also names the fine dust (`dust`, NOAA GEFS-Aerosols, a byte a quarter degree).
+
+The same job writes `planet/lines.json` once for every run of the GFS (`planet_lines.py`): lines of cooling for the whole Earth and, 1 May to 20 July, the stationary front of East Asia.
