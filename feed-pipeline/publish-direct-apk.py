@@ -27,6 +27,42 @@ APK_URL = "https://api.synoptic.pathos.page/download/direct/latest"
 PLANET = ("planet/synoptic-planet.apk", "planet/latest.json", "https://api.synoptic.pathos.page/download/planet/latest")
 
 
+# The same for Macs. The version code is that of `update::number`: 1.0.13 is 1000013
+MAC = ("planet/synoptic-planet.dmg", "planet/latest-mac.json", "https://api.synoptic.pathos.page/download/mac/latest")
+
+
+def number(name: str) -> int:
+    n = 0
+    for p in name.split(".")[:3]:
+        n = n * 1000 + int(p)
+    return n
+
+
+def wrong_with_image(image: Path, name: str) -> str | None:
+    """Why a disk image is not to be published."""
+    import plistlib
+    import tempfile
+    with tempfile.TemporaryDirectory() as at:
+        if subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", at, str(image)]).returncode:
+            return "it cannot be opened"
+        try:
+            app = Path(at) / "Synoptic Planet.app"
+            info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+            said = (info.get("CFBundleIdentifier"), info.get("CFBundleShortVersionString"))
+            if said != ("page.pathos.synoptic.planet", name):
+                return f"it is {said}, not version {name}"
+            core = (app / "Contents/MacOS/synoptic-planet").read_bytes()
+            if b"https://api.synoptic.pathos.page" not in core or b"http://localhost" in core:
+                return "it speaks to another server"
+            if str(Path.home()).encode() in core:
+                return "the name of a folder of this Mac is in it"
+            if subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], capture_output=True).returncode:
+                return "its signature does not hold"
+        finally:
+            subprocess.run(["hdiutil", "detach", "-quiet", "-force", at])
+    return None
+
+
 # Who signs the new app: the key of the former one
 SIGNER = "72110188c1864677cacf4b0e907bf3fb5948bce581ce56575e633ac4a996e3ca"
 
@@ -74,20 +110,26 @@ def run(cmd: list[str]) -> None:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apk", required=True, type=Path)
-    parser.add_argument("--version-code", required=True, type=int)
+    parser.add_argument("--version-code", type=int, help="not for a Mac, where it follows from the name")
     parser.add_argument("--version-name", required=True)
     parser.add_argument("--notes", default="")
     parser.add_argument("--bucket", default="synoptic-downloads")
     parser.add_argument("--config", default="wrangler.toml")
     parser.add_argument("--manifest-only", action="store_true", help="update latest.json without re-uploading the APK")
-    parser.add_argument("--product", choices=["direct", "planet"], default="direct")
+    parser.add_argument("--product", choices=["direct", "planet", "mac"], default="direct")
     args = parser.parse_args(argv)
-    apk_key, manifest_key, apk_url = PLANET if args.product == "planet" else (APK_KEY, MANIFEST_KEY, APK_URL)
+    apk_key, manifest_key, apk_url = {"planet": PLANET, "mac": MAC}.get(args.product, (APK_KEY, MANIFEST_KEY, APK_URL))
+    if args.product == "mac":
+        args.version_code = number(args.version_name)
+    elif args.version_code is None:
+        parser.error("--version-code is missing")
 
     apk = args.apk.resolve()
     if not apk.is_file():
         parser.error(f"APK not found: {apk}")
     if args.product == "planet" and (why := wrong_with(apk, args.version_code, args.version_name)):
+        parser.error(why)
+    if args.product == "mac" and (why := wrong_with_image(apk, args.version_name)):
         parser.error(why)
     data = apk.read_bytes()
     sha = hashlib.sha256(data).hexdigest()
@@ -103,7 +145,7 @@ def main(argv=None) -> int:
     if not args.manifest_only:
         run([
             "wrangler", "r2", "object", "put", f"{args.bucket}/{apk_key}",
-            f"--file={apk}", "--content-type=application/vnd.android.package-archive",
+            f"--file={apk}", "--content-type=" + ("application/x-apple-diskimage" if args.product == "mac" else "application/vnd.android.package-archive"),
             "--remote", "-c", args.config,
         ])
     with tempfile.TemporaryDirectory() as tmp:

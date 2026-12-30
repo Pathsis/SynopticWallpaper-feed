@@ -36,7 +36,7 @@ function env(records) {
 
 test("the gateway goes by the token, under any address of the same thing", async () => {
   const old = `planet/1/${now - 9 * H}-e5.syn`, present = `planet/1/${now - H}-e5.syn`;
-  const e = env({ [old]: "old", [present]: "present", "planet/manifest.json": JSON.stringify({ version: 1, frames: [{ valid: now - 9 * H }, { valid: now - H }], dust: [{ valid: now }] }), "planet/latest.json": "{\"versionCode\":7}", "planet/synoptic-planet.apk": "new", "latest.json": "{\"versionCode\":3}", "synopticwallpaper-direct.apk": "former" });
+  const e = env({ [old]: "old", [present]: "present", "planet/manifest.json": JSON.stringify({ version: 1, frames: [{ valid: now - 9 * H }, { valid: now - H }], dust: [{ valid: now }] }), "planet/latest.json": "{\"versionCode\":7}", "planet/synoptic-planet.apk": "new", "planet/latest-mac.json": "{\"versionCode\":1000013}", "planet/synoptic-planet.dmg": "disk", "latest.json": "{\"versionCode\":3}", "synopticwallpaper-direct.apk": "former" });
   const token = async (plan) => signAccessToken({ iss: "synoptic-auth", sub: "x", plan, iat: now, exp: now + 600 }, "s");
   const ask = async (path, plan) => worker.fetch(new Request(`https://api.example${path}`, { headers: { Authorization: `Bearer ${plan === "old" ? "old-shared-token" : await token(plan)}` } }), e);
   for (const prefix of ["/", "/v1/", "/v2/"]) {
@@ -56,4 +56,8 @@ test("the gateway goes by the token, under any address of the same thing", async
   assert.equal((await (await ask("/download/direct/latest.json", "free")).json()).versionCode, 3);
   assert.equal(await (await ask("/download/direct/latest", "free")).text(), "former");
   assert.equal((await worker.fetch(new Request("https://api.example/download/planet/latest"), e)).status, 401);
+  // And the Macs' own
+  assert.equal((await (await ask("/download/mac/latest.json", "free")).json()).versionCode, 1000013);
+  assert.equal(await (await ask("/download/mac/latest", "free")).text(), "disk");
+  for (const p of ["latest", "latest.json"]) assert.equal((await worker.fetch(new Request(`https://api.example/download/mac/${p}`), e)).status, 401);
 });

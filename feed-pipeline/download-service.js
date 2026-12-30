@@ -5,7 +5,7 @@
 // - token = first 32 hex chars of HMAC-SHA256(DOWNLOAD_SECRET || AUTH_CODE_SECRET || AUTH_JWT_SECRET, "download:v1:" + out_trade_no)
 // - the order must exist in activation_codes (issued by Afdian fulfillment) and not be revoked
 // - /download/direct, the address of the former app's orders, gives the new package too: whoever buys gets the app that is looked after
-// GET /download/planet/latest(.json), /download/direct/latest(.json): what the apps ask for themselves, with their token
+// GET /download/planet/latest(.json), /download/mac/latest(.json), /download/direct/latest(.json): what the apps ask for themselves, with their token
 
 import { hmacHex, verifyAccessToken } from "./auth-service.js";
 import { getObject, objectResponse } from "./partial-content.js";
@@ -17,7 +17,7 @@ export const DIRECT_UPDATE_MANIFEST_KEY = "latest.json";
 const PRODUCTS = {
   direct: { apk: DIRECT_APK_KEY, filename: DIRECT_APK_FILENAME, manifest: DIRECT_UPDATE_MANIFEST_KEY },
   planet: { apk: "planet/synoptic-planet.apk", filename: "SynopticPlanet.apk", manifest: "planet/latest.json" },
-  mac: { apk: "planet/synoptic-planet.dmg", filename: "SynopticPlanet.dmg", type: "application/x-apple-diskimage" },
+  mac: { apk: "planet/synoptic-planet.dmg", filename: "SynopticPlanet.dmg", manifest: "planet/latest-mac.json", type: "application/x-apple-diskimage" },
 };
 const TOKEN_CONTEXT = "download:v1:";
 const TOKEN_HEX_LEN = 32;
@@ -120,7 +120,7 @@ export async function handleDownloadRequest(request, env) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
 
-  const asked = /^\/download\/(direct|planet)\/latest(\.json)?$/.exec(path);
+  const asked = /^\/download\/(direct|planet|mac)\/latest(\.json)?$/.exec(path);
   const product = asked ? PRODUCTS[asked[1]] : null;
   if (asked && asked[2]) {
     if (request.method !== "GET" && request.method !== "HEAD") {
