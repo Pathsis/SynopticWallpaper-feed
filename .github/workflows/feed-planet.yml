@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
-      PACKER_SHA256: ee392ed0a75adf44538041fd5e287c9c94ca8664d99c6b47a58ce3dcd74e4996
+      PACKER_SHA256: f1b60ac0480148541cfd67995b2073864f922b8353cf90c8b47c9da8de426c5d
       AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
       AWS_DEFAULT_REGION: auto

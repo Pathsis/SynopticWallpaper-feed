@@ -166,3 +166,8 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
 `feed-planet.yml` packs the weather of the whole Earth in one piece, without regions: `planet/manifest.json`, `planet/1/<hour>-<e|g><run>.syn` (e: ECMWF, g: NOAA GFS), and the
 airports' reports. Dispatched by `synoptic-feed-cron` five minutes past every quarter. The program `planet-pack` is built elsewhere and lies in the private store under
 `tools/`; its checksum is pinned in the workflow. The API serves these objects at `/planet/...` to any valid token; `planet/pro/...` to Pro tokens only; `tools/...` to nobody.
+
+`feed-planet-radar.yml` (every ten minutes, `planet_radar.py`) puts one radar picture of the whole Earth together, 0.05 degrees a cell: `planet/1/radar-open-<time>.syn` from NOAA MRMS and DWD,
+`planet/1/radar-all-<time>.syn` with RainViewer beneath them, both named in `planet/radar.json`. RainViewer's one colour scale is turned back into strengths by `rainviewer_colors.csv` (its
+published table); if more than 1 % of the pixels are of other colours its picture is left out. To take RainViewer out, drop the "all" picture.
+`planet/manifest.json` also names the fine dust (`dust`, NOAA GEFS-Aerosols, a byte a quarter degree).

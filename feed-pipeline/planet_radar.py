@@ -1,0 +1,184 @@
+"""One radar picture of the whole Earth for the new app: NOAA MRMS (USA), DWD (Germany and around) and, in a second one, RainViewer beneath them.
+
+planet_radar.py OUT PLANET_PACK writes OUT/planet/1/radar-{open,all}-<time>.syn and OUT/planet/radar.json. A cell of 0.05 degrees, from 75 N to 60 S and from 180 W on, is a byte:
+0 no radar sees it, DRY it is seen and dry, and above WET how much falls, on the scale of `wet` in the app's models.rs. The app shows the model's rain where nothing is seen.
+RainViewer is only in "all": it can be taken out again by dropping that one.
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import gzip
+import io
+import json
+import math
+import subprocess
+import sys
+import tarfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+import pack_feed as feed
+
+STEP, NORTH, SOUTH = 0.05, 75.0, -60.0
+NX, NY = 7200, 2700
+DRY, WET = 40, 60
+LEVELS = 26  # steps between the least and the most rain; more cannot be told apart
+OLD = 45 * 60
+
+LON = (np.arange(NX) + 0.5) * STEP - 180.0
+LAT = NORTH - (np.arange(NY) + 0.5) * STEP
+
+
+def rate(dbz: np.ndarray) -> np.ndarray:
+    """Millimetres an hour (Marshall and Palmer); nothing below 12 dBZ, which seldom reaches the ground."""
+    return np.where(dbz < 12.0, 0.0, (10.0 ** (np.clip(dbz, -30, 60) / 10.0) / 200.0) ** (1.0 / 1.6)).astype(np.float32)
+
+
+def byte(mm: np.ndarray, seen: np.ndarray) -> np.ndarray:
+    k = np.log1p(np.clip(mm, 0.0, 50.0) * 10.0) / math.log(501.0)
+    k = np.rint(k * LEVELS) / LEVELS
+    return np.where(~seen, 0, np.where(k <= 0.0, DRY, WET + np.rint(k * (255 - WET)))).astype(np.uint8)
+
+
+def mrms(now: datetime) -> tuple[int, np.ndarray, np.ndarray, slice, slice]:
+    at, key = feed.mrms_list_recent(now)[-1]
+    vals, north, lon1, di, dj, ni, nj = feed.decode_grib2_message(gzip.decompress(feed.http_get_bytes(f"{feed.MRMS_BUCKET}/{key}", timeout=40)))
+    west = lon1 - 360.0 if lon1 > 180.0 else lon1
+    n = int(round(STEP / di))  # five of its cells in one of ours, either way
+    top, left = NORTH, -180.0
+    r0, c0 = int(math.ceil((top - (north + dj / 2)) / STEP - 1e-6)), int(math.ceil((west - di / 2 - left) / STEP - 1e-6))
+    sr, sc = int(round((north + dj / 2 - (top - r0 * STEP)) / dj)), int(round((left + c0 * STEP - (west - di / 2)) / di))
+    rows, cols = (nj - sr) // n, (ni - sc) // n
+    v = vals[sr:sr + rows * n, sc:sc + cols * n].astype(np.float32).reshape(rows, n, cols, n)
+    seen = (v > -900.0).mean(axis=(1, 3)) > 0.5
+    return at, rate(v).mean(axis=(1, 3)), seen, slice(r0, r0 + rows), slice(c0, c0 + cols)
+
+
+def dwd() -> tuple[int, np.ndarray, np.ndarray, slice, slice]:
+    import h5py
+    from pyproj import Transformer
+    at, name = feed.dwd_list_recent_tars(1)[-1]
+    with tarfile.open(fileobj=io.BytesIO(feed.http_get_bytes(f"{feed.DWD_RV_BASE}/{name}", timeout=40)), mode="r:*") as tf:
+        raw = tf.extractfile(next(m for m in tf.getmembers() if m.name.endswith("_000-hd5"))).read()
+    with h5py.File(io.BytesIO(raw), "r") as f:
+        data = f["dataset1/data1/data"][:]
+        what, where = dict(f["dataset1/data1/what"].attrs), dict(f["where"].attrs)
+    none, dry = float(what.get("nodata", 65535)), float(what.get("undetect", 0))
+    mm = rate(np.where((data == none) | (data == dry), -99.0, data.astype(np.float32) * float(what["gain"]) + float(what["offset"])))
+    tr = Transformer.from_crs("EPSG:4326", where["projdef"].decode(), always_xy=True)
+    (x0, y0), (x1, y1), (_, y2) = (tr.transform(float(where[c + "_lon"]), float(where[c + "_lat"])) for c in ("UL", "LR", "LL"))
+    b = feed.DWD_BOUNDS
+    rows, cols = slice(int((NORTH - b["latMax"]) / STEP), int((NORTH - b["latMin"]) / STEP)), slice(int((b["lonMin"] + 180) / STEP), int((b["lonMax"] + 180) / STEP))
+    sums, seen = 0.0, 0.0
+    # The middle of nine points in each cell
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            lon, lat = np.meshgrid(LON[cols] + dx * STEP / 3, LAT[rows] + dy * STEP / 3)
+            x, y = tr.transform(lon, lat)
+            c, r = np.rint((x - x0) / (x1 - x0) * (data.shape[1] - 1)).astype(int), np.rint((y - y0) / (y2 - y0) * (data.shape[0] - 1)).astype(int)
+            ok = (c >= 0) & (c < data.shape[1]) & (r >= 0) & (r < data.shape[0])
+            r, c = np.clip(r, 0, data.shape[0] - 1), np.clip(c, 0, data.shape[1] - 1)
+            ok &= data[r, c] != none
+            sums, seen = sums + np.where(ok, mm[r, c], 0.0), seen + ok
+    return at, (sums / np.maximum(seen, 1)).astype(np.float32), seen > 4, rows, cols
+
+
+def shades() -> dict[int, float]:
+    """RainViewer's one colour scale ("Universal Blue") back into dBZ, from its published table (rainviewer_colors.csv)."""
+    out: dict[int, list[int]] = {}
+    for line in (Path(__file__).parent / "rainviewer_colors.csv").read_text().splitlines()[1:]:
+        dbz, colour = line.split(",")
+        out.setdefault(int(colour[1:], 16), []).append(int(dbz))
+    return {k: sum(v) / len(v) for k, v in out.items() if k & 0xFF}
+
+
+def rainviewer(zoom: int = 4) -> tuple[int, np.ndarray, np.ndarray]:
+    meta = json.loads(feed.http_get_bytes(feed.RAINVIEWER_META, timeout=15).decode())
+    last = meta["radar"]["past"][-1]
+    base, n = f"{meta['host']}{last['path']}/512", 1 << zoom
+    get = lambda url: np.asarray(Image.open(io.BytesIO(feed.http_get_bytes(url, timeout=20))).convert("RGBA"))
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        cover = list(pool.map(lambda k: get(f"{meta['host']}/v2/coverage/0/512/2/{k % 4}/{k // 4}/0/0_0.png")[..., 3] < 64, range(16)))
+        seen = np.vstack([np.hstack(cover[r * 4:r * 4 + 4]) for r in range(4)])  # 2048 pixels round the Earth
+        s = 2048 // n
+        wanted = [(x, y) for y in range(n) for x in range(n) if seen[y * s:(y + 1) * s, x * s:(x + 1) * s].any()]
+        tiles = list(pool.map(lambda t: get(f"{base}/{zoom}/{t[0]}/{t[1]}/2/0_0.png"), wanted))
+    table = shades()
+    keys = np.array(sorted(table), dtype=np.uint32)
+    values = np.array([table[int(k)] for k in keys], dtype=np.float32)
+    world = np.zeros((n * 512, n * 512), dtype=np.float32)
+    odd = 0
+    for (x, y), a in zip(wanted, tiles):
+        code = (a[..., 0].astype(np.uint32) << 24) | (a[..., 1].astype(np.uint32) << 16) | (a[..., 2].astype(np.uint32) << 8) | a[..., 3]
+        i = np.clip(np.searchsorted(keys, code), 0, len(keys) - 1)
+        hit = keys[i] == code
+        odd += int(((code & 0xFF) > 0).sum() - hit.sum())
+        world[y * 512:(y + 1) * 512, x * 512:(x + 1) * 512] = np.where(hit, rate(values[i]), 0.0)
+    print(f"rainviewer: {len(wanted)} tiles, {odd} pixels of unknown colours")
+    if odd > 0.01 * len(wanted) * 512 * 512:
+        raise RuntimeError("RainViewer's colours have changed")
+    size = world.shape[0]
+    x = (LON + 180.0) / 360.0 * size - 0.5
+    y = (1.0 - np.log(np.tan(np.pi / 4 + np.radians(LAT) / 2)) / np.pi) / 2.0 * size - 0.5
+    x0, y0 = np.floor(x).astype(int), np.floor(y).astype(int)
+    fx, fy = (x - x0).astype(np.float32)[None, :], (y - y0).astype(np.float32)[:, None]
+    at = lambda r, c: world[np.clip(r, 0, size - 1)[:, None], (c % size)[None, :]]
+    mm = (at(y0, x0) * (1 - fx) + at(y0, x0 + 1) * fx) * (1 - fy) + (at(y0 + 1, x0) * (1 - fx) + at(y0 + 1, x0 + 1) * fx) * fy
+    f = 2048 / size
+    cover = seen[np.clip(((y + 0.5) * f).astype(int), 0, 2047)[:, None], np.clip(((x + 0.5) * f).astype(int), 0, 2047)[None, :]]
+    return int(last["time"]), mm, cover
+
+
+def main() -> int:
+    out, packer = Path(sys.argv[1]), sys.argv[2]
+    (out / "planet/1").mkdir(parents=True, exist_ok=True)
+    now = datetime.now(timezone.utc)
+    clock = int(time.time())
+    parts, times, who = [], [], []
+    for name, get in (("MRMS", lambda: mrms(now)), ("DWD", dwd)):
+        try:
+            p = get()
+            if clock - p[0] > OLD:
+                raise RuntimeError(f"{(clock - p[0]) // 60} minutes old")
+            parts.append(p); times.append(p[0]); who.append(name)
+        except Exception as e:  # one of them may be missing
+            print(f"{name}: {type(e).__name__}: {e}")
+    beneath = None
+    try:
+        beneath = rainviewer()
+        if clock - beneath[0] > OLD:
+            raise RuntimeError("RainViewer's last picture is old")
+    except Exception as e:
+        print(f"RainViewer: {type(e).__name__}: {e}")
+        beneath = None
+    made = {"version": 1, "made": clock, "west": -180, "north": NORTH, "step": STEP, "nx": NX, "ny": NY}
+    names = []
+    for kind, base in (("open", None), ("all", beneath)):
+        if kind == "all" and base is None or not parts and base is None:
+            continue
+        mm = base[1].copy() if base else np.zeros((NY, NX), np.float32)
+        seen = base[2].copy() if base else np.zeros((NY, NX), bool)
+        for _, m, s, r, c in parts:
+            mm[r, c] = np.where(s, m, mm[r, c]); seen[r, c] |= s
+        b = byte(mm, seen)
+        at = max(times + ([base[0]] if base else []))
+        raw, name = out / f"{kind}.raw", f"planet/1/radar-{kind}-{at}.syn"
+        raw.write_bytes(b.tobytes())
+        subprocess.run([packer, "plane", str(raw), str(out / name), str(NX), str(NY), str(at)], check=True)
+        size = (out / name).stat().st_size
+        print(f"{name}: {size // 1000} KB, seen {seen.mean():.1%}, rain on {(b > WET).mean():.2%}")
+        made[kind] = {"file": name, "at": at, "bytes": size, "from": who + (["RainViewer"] if base else [])}
+        names.append(name)
+    if not names:
+        return 1
+    (out / "planet/radar.json").write_text(json.dumps(made, indent=1))
+    (out / "new-radar.txt").write_text("".join(n + "\n" for n in names))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

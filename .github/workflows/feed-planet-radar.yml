@@ -1,0 +1,47 @@
+name: Radar of the whole Earth (new app)
+
+# Dispatched by the Worker `synoptic-feed-cron` every 10 minutes: NOAA MRMS and DWD, and in a second picture RainViewer beneath them (planet_radar.py).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: synoptic-feed-planet-radar
+  cancel-in-progress: false
+
+jobs:
+  pack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      PACKER_SHA256: f1b60ac0480148541cfd67995b2073864f922b8353cf90c8b47c9da8de426c5d
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "feed-pipeline/requirements.txt"
+      - run: pip install -q -r feed-pipeline/requirements.txt
+      - name: Fetch the program
+        run: |
+          aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors "s3://$R2_BUCKET/tools/planet-pack" planet-pack
+          echo "$PACKER_SHA256  planet-pack" | sha256sum -c -
+          chmod +x planet-pack
+      - name: Put the radars together
+        run: timeout 300 python3 feed-pipeline/planet_radar.py out "$PWD/planet-pack"
+      - name: Publish, the list last
+        run: |
+          while read -r f; do
+            aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/octet-stream "out/$f" "s3://$R2_BUCKET/$f"
+          done < out/new-radar.txt
+          aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/json out/planet/radar.json "s3://$R2_BUCKET/planet/radar.json"
