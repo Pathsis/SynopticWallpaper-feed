@@ -53,6 +53,8 @@ export default {
     const jobs = [
       dispatchWorkflow(env, "feed-radar.yml", { force: "false" }),
     ];
+    // The whole Earth for the new app: five minutes past the quarter, when the airports' reports of the hour and the half hour are in
+    if (minute % 15 === 5) jobs.push(dispatchWorkflow(env, "feed-planet.yml", {}));
     if (minute % 15 === 0) {
       const fullHour = minute % 60 === 0;
       // At :00 include the slower GFS/ECMWF layers in one workflow; other quarter-hours only

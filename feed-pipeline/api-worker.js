@@ -155,7 +155,8 @@ function baseObjectHeaders(obj, key, request, version) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const path = url.pathname;
+    // The whole Earth in one piece, for the new app: /planet/... is the object of that name, without versions or regions in the address
+    const path = url.pathname.startsWith("/planet/") ? `/v2${url.pathname}` : url.pathname;
 
     if (path === "/auth" || path.startsWith("/auth/")) {
       return handleAuthRequest(request, env);
@@ -242,10 +243,11 @@ export default {
     }
     // What is paid for is asked for by its key: the profile is only a part of the address, and any other
     // address of the same object (/v1/pro-assets/...) used to serve it to a free guest token.
-    if (key.startsWith("pro-assets/") && !(auth.kind === "jwt" && auth.plan === "pro")) {
+    if ((key.startsWith("pro-assets/") || key.startsWith("planet/pro/")) && !(auth.kind === "jwt" && auth.plan === "pro")) {
       return jsonResponse({ error: "pro_required" }, 403, version, { "WWW-Authenticate": 'Bearer realm="synoptic-pro"' });
     }
-    if (key === "retention.json") {
+    // The feed's own books and programs are nobody's
+    if (key === "retention.json" || key.startsWith("tools/")) {
       return jsonResponse({ error: "not_found", key }, 404, version);
     }
 
@@ -260,7 +262,7 @@ export default {
     }
 
     let storageKey = key;
-    if (profile === "free" || (auth.kind === "jwt" && auth.plan === "free")) {
+    if (!key.startsWith("planet/") && (profile === "free" || (auth.kind === "jwt" && auth.plan === "free"))) {
       // Free 2D dataset lives under free2d/ when published; fall back to the current object
       // set until the legacy-2D feed has been populated.
       storageKey = `free2d/${key}`;

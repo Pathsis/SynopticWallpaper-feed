@@ -160,3 +160,9 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
   segments; RainViewer thread sessions close; MRMS listing follows `IsTruncated` (bounded pages);
   typhoon fetch is cached per process. Feed docs list current shard bounds and 10-minute models
   pack timeout.
+
+## The whole Earth, for the new app
+
+`feed-planet.yml` packs the weather of the whole Earth in one piece, without regions: `planet/manifest.json`, `planet/1/<hour>-<e|g><run>.syn` (e: ECMWF, g: NOAA GFS), and the
+airports' reports. Dispatched by `synoptic-feed-cron` five minutes past every quarter. The program `planet-pack` is built elsewhere and lies in the private store under
+`tools/`; its checksum is pinned in the workflow. The API serves these objects at `/planet/...` to any valid token; `planet/pro/...` to Pro tokens only; `tools/...` to nobody.

@@ -1,0 +1,41 @@
+name: Pack the whole Earth (new app)
+
+# Dispatched by the Worker `synoptic-feed-cron` every 15 minutes. The program is taken ready-made from the private store; its checksum is pinned here.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: synoptic-feed-planet
+  cancel-in-progress: false
+
+jobs:
+  pack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      PACKER_SHA256: ee392ed0a75adf44538041fd5e287c9c94ca8664d99c6b47a58ce3dcd74e4996
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+    steps:
+      - name: Fetch the program and the last manifest
+        run: |
+          aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors "s3://$R2_BUCKET/tools/planet-pack" planet-pack
+          echo "$PACKER_SHA256  planet-pack" | sha256sum -c -
+          chmod +x planet-pack
+          aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors "s3://$R2_BUCKET/planet/manifest.json" last.json || echo '{}' > last.json
+      - name: Fetch and pack what is new
+        run: timeout 540 ./planet-pack out last.json
+      - name: Publish, the manifest last
+        run: |
+          while read -r f; do
+            aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/octet-stream "out/$f" "s3://$R2_BUCKET/$f"
+          done < out/new.txt
+          aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/json out/planet/manifest.json "s3://$R2_BUCKET/planet/manifest.json"

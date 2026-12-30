@@ -273,3 +273,21 @@ test("Pro assets are served to Pro licenses only, whatever address asks for them
   }
   assert.equal(await ask("/v1/gfs/a.png", free), 200);
 });
+
+test("the whole Earth has an address of its own, and what is paid for a gate", async () => {
+  const env = { ...makeEnv({ ...records, "planet/manifest.json": "{\"version\":1}", "planet/1/a.syn": "frame", "planet/pro/relief.map": "fine", "tools/planet-pack": "program" }), AUTH_JWT_SECRET: "jwt-secret" };
+  const now = Math.floor(Date.now() / 1000);
+  const ask = async (path, plan) => {
+    const headers = plan ? { Authorization: `Bearer ${await signAccessToken({ iss: "synoptic-auth", sub: "device-1", plan, iat: now, exp: now + 600 }, "jwt-secret")}` } : {};
+    return worker.fetch(new Request(`https://api.example${path}`, { headers }), env);
+  };
+  assert.equal((await ask("/planet/manifest.json")).status, 401);
+  assert.equal(await (await ask("/planet/manifest.json", "free")).text(), "{\"version\":1}");
+  assert.equal(await (await ask("/planet/1/a.syn", "free")).text(), "frame");
+  assert.match((await ask("/planet/1/a.syn", "free")).headers.get("Cache-Control"), /immutable/);
+  assert.equal((await ask("/planet/pro/relief.map", "free")).status, 403);
+  assert.equal((await ask("/v1/planet/pro/relief.map", "free")).status, 403);
+  assert.equal(await (await ask("/planet/pro/relief.map", "pro")).text(), "fine");
+  assert.equal((await ask("/v1/tools/planet-pack", "pro")).status, 404);
+  assert.equal((await ask("/planet/..%2ftools/planet-pack", "pro")).status, 400);
+});
