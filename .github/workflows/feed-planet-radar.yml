@@ -41,6 +41,17 @@ jobs:
         run: |
           aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors "s3://$R2_BUCKET/planet/radar.json" last-radar.json || true
           timeout 300 python3 feed-pipeline/planet_radar.py out "$PWD/planet-pack" last-radar.json
+      - name: Finer temperatures of the USA, every hour
+        continue-on-error: true
+        run: |
+          aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors "s3://$R2_BUCKET/planet/fine.json" last-fine.json || true
+          timeout 100 python3 feed-pipeline/planet_hrrr.py out "$PWD/planet-pack" last-fine.json
+          if [ -f out/planet/fine.json ]; then
+            while read -r f; do
+              aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/octet-stream "out/$f" "s3://$R2_BUCKET/$f"
+            done < out/new-fine.txt
+            aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/json out/planet/fine.json "s3://$R2_BUCKET/planet/fine.json"
+          fi
       - name: Lines of cooling and stationary fronts, when there is a newer run
         continue-on-error: true
         run: |

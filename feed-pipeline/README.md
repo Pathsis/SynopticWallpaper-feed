@@ -173,3 +173,5 @@ published table); if more than 1 % of the pixels are of other colours its pictur
 `planet/manifest.json` also names the fine dust (`dust`, NOAA GEFS-Aerosols, a byte a quarter degree).
 
 The same job writes `planet/lines.json` once for every run of the GFS (`planet_lines.py`): lines of cooling for the whole Earth and, 1 May to 20 July, the stationary front of East Asia.
+
+And once an hour the temperature over the USA every 3 km (`planet_hrrr.py`, NOAA HRRR): `planet/fine.json`, `planet/1/fine-<hour>-<run>.syn`.
