@@ -242,7 +242,7 @@ test("signed Afdian webhook issues pre-bound code, sends private message, and is
   const code = await deriveActivationCode(env, "buyer@example.com", order.out_trade_no);
   assert.match(sendCall.params.content, new RegExp(code.replace(/-/g, "\\-")));
   assert.match(sendCall.params.content, /2026122800012345/);
-  assert.match(sendCall.params.content, /App 下载：https:\/\/api\.synoptic\.pathos\.page\/download\/direct\?o=2026122800012345&t=[0-9a-f]{32}/);
+  assert.match(sendCall.params.content, /安卓版下载：https:\/\/api\.synoptic\.pathos\.page\/download\/planet\?o=2026122800012345&t=[0-9a-f]{32}/);
 
   const expectedEmailHash = await emailHash(env, "buyer@example.com");
   const codeRow = env.AUTH_DB.db.prepare(
@@ -513,21 +513,21 @@ test("signed download link serves the direct APK only for issued, non-revoked or
   const apkBytes = new TextEncoder().encode("fake-apk-bytes");
   const downloadBucket = {
     async get(key) {
-      assert.equal(key, "synopticwallpaper-direct.apk");
+      assert.ok(["planet/synoptic-planet.apk", "planet/synoptic-planet.dmg"].includes(key), key);
       return {
         size: apkBytes.length,
         body: new ReadableStream({ start(c) { c.enqueue(apkBytes); c.close(); } }),
       };
     },
     async head(key) {
-      assert.equal(key, "synopticwallpaper-direct.apk");
+      assert.equal(key, "planet/synoptic-planet.apk");
       return { size: apkBytes.length };
     },
   };
   const dlEnv = { ...env, DOWNLOAD_BUCKET: downloadBucket };
   const url = await signedDownloadUrl(dlEnv, order.out_trade_no);
   const parsed = new URL(url);
-  assert.equal(parsed.origin + parsed.pathname, "https://api.synoptic.pathos.page/download/direct");
+  assert.equal(parsed.origin + parsed.pathname, "https://api.synoptic.pathos.page/download/planet");
   const token = parsed.searchParams.get("t");
   assert.match(token, /^[0-9a-f]{32}$/);
   assert.equal(await verifyDownloadToken(dlEnv, order.out_trade_no, token), true);
@@ -537,9 +537,15 @@ test("signed download link serves the direct APK only for issued, non-revoked or
   const getRes = await worker.fetch(new Request(url), dlEnv);
   assert.equal(getRes.status, 200);
   assert.equal(getRes.headers.get("Content-Type"), "application/vnd.android.package-archive");
-  assert.match(getRes.headers.get("Content-Disposition") || "", /SynopticWallpaper-direct\.apk/);
+  assert.match(getRes.headers.get("Content-Disposition") || "", /SynopticPlanet\.apk/);
   assert.equal(getRes.headers.get("Cache-Control"), "private, no-store");
   assert.equal(await getRes.text(), "fake-apk-bytes");
+
+  // The address of the former app's orders gives the new one; the same order has the image for a Mac
+  assert.match((await worker.fetch(new Request(url.replace("/planet?", "/direct?")), dlEnv)).headers.get("Content-Disposition"), /SynopticPlanet\.apk/);
+  const mac = await worker.fetch(new Request(await signedDownloadUrl(dlEnv, order.out_trade_no, "mac")), dlEnv);
+  assert.deepEqual([mac.status, mac.headers.get("Content-Type")], [200, "application/x-apple-diskimage"]);
+  assert.match(mac.headers.get("Content-Disposition"), /SynopticPlanet\.dmg/);
 
   const headRes = await worker.fetch(new Request(url, { method: "HEAD" }), dlEnv);
   assert.equal(headRes.status, 200);

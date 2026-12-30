@@ -1,6 +1,7 @@
-// Cloudflare Worker cron dispatcher for the SynopticWallpaper feed workflows.
+// Cloudflare Worker cron dispatcher for the feed of Synoptic Planet. The former app's jobs (feed-radar.yml, feed-models.yml) are no longer
+// started by the clock since 2026-12-31; they can still be by hand.
 // Deployed as Worker `synoptic-feed-cron` (account <CLOUDFLARE_ACCOUNT_ID>).
-// Cron `*/5 * * * *`: dispatch radar every 5 min, models every 15 min (UTC minute % 15 == 0).
+// Cron `*/5 * * * *`: at :05, :20, :35 and :50 the weather, at :05, :15, … the radars.
 // Secret binding required on the Worker: GITHUB_TOKEN (GitHub token with Actions write on the feed repo).
 const FEED_REPO = "Pathsis/SynopticWallpaper-feed";
 const DISPATCH_TIMEOUT_MS = 15_000;
@@ -50,25 +51,11 @@ export default {
   async scheduled(event, env, _ctx) {
     const now = new Date(event.scheduledTime || Date.now());
     const minute = now.getUTCMinutes();
-    const jobs = [
-      dispatchWorkflow(env, "feed-radar.yml", { force: "false" }),
-    ];
+    const jobs = [];
     // The whole Earth for the new app: five minutes past the quarter, when the airports' reports of the hour and the half hour are in
     if (minute % 15 === 5) jobs.push(dispatchWorkflow(env, "feed-planet.yml", {}));
     // Its radars, every ten minutes: RainViewer has a new picture then
     if (minute % 10 === 5) jobs.push(dispatchWorkflow(env, "feed-planet-radar.yml", {}));
-    if (minute % 15 === 0) {
-      const fullHour = minute % 60 === 0;
-      // At :00 include the slower GFS/ECMWF layers in one workflow; other quarter-hours only
-      // dispatch the fast HRRR/typhoon layers so a single models run never doubles up in the queue.
-      jobs.push(
-        dispatchWorkflow(env, "feed-models.yml", {
-          layers: fullHour ? "gfs,ecmwf,ecmwfmodel,hrrr,typhoons" : "hrrr,typhoons",
-          regions: "east-asia,north-america,europe,oceania,southeast-asia,mediterranean,central-asia",
-          force: "false",
-        })
-      );
-    }
     const results = await Promise.allSettled(jobs);
     const failed = results.filter((result) => result.status === "rejected");
     if (failed.length > 0) {

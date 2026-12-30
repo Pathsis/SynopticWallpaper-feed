@@ -1,11 +1,11 @@
-// Signed direct-APK download endpoint for SynopticWallpaper Afdian orders.
+// What there is to download: Synoptic Planet for phones and Macs, and for those who still have it the former app.
 //
-// GET/HEAD /download/direct?o=<out_trade_no>&t=<token>
-// - token = first 32 hex chars of HMAC-SHA256(DOWNLOAD_SECRET || AUTH_CODE_SECRET || AUTH_JWT_SECRET,
-//   "download:v1:" + out_trade_no)
+// GET/HEAD /download/planet?o=<out_trade_no>&t=<token>   the package for phones, for a buyer
+// GET/HEAD /download/mac?o=<out_trade_no>&t=<token>      the disk image for Macs
+// - token = first 32 hex chars of HMAC-SHA256(DOWNLOAD_SECRET || AUTH_CODE_SECRET || AUTH_JWT_SECRET, "download:v1:" + out_trade_no)
 // - the order must exist in activation_codes (issued by Afdian fulfillment) and not be revoked
-// - serves DOWNLOAD_BUCKET object `synopticwallpaper-direct.apk`; overwrite that object when a new
-//   direct APK is released so all existing buyer links keep working.
+// - /download/direct, the address of the former app's orders, gives the new package too: whoever buys gets the app that is looked after
+// GET /download/planet/latest(.json), /download/direct/latest(.json): what the apps ask for themselves, with their token
 
 import { hmacHex, verifyAccessToken } from "./auth-service.js";
 import { getObject, objectResponse } from "./partial-content.js";
@@ -17,6 +17,7 @@ export const DIRECT_UPDATE_MANIFEST_KEY = "latest.json";
 const PRODUCTS = {
   direct: { apk: DIRECT_APK_KEY, filename: DIRECT_APK_FILENAME, manifest: DIRECT_UPDATE_MANIFEST_KEY },
   planet: { apk: "planet/synoptic-planet.apk", filename: "SynopticPlanet.apk", manifest: "planet/latest.json" },
+  mac: { apk: "planet/synoptic-planet.dmg", filename: "SynopticPlanet.dmg", type: "application/x-apple-diskimage" },
 };
 const TOKEN_CONTEXT = "download:v1:";
 const TOKEN_HEX_LEN = 32;
@@ -50,11 +51,11 @@ async function downloadToken(env, orderId) {
   return (await hmacHex(secret, `${TOKEN_CONTEXT}${orderId}`)).slice(0, TOKEN_HEX_LEN);
 }
 
-export async function signedDownloadUrl(env, orderId) {
+export async function signedDownloadUrl(env, orderId, what = "planet") {
   const order = String(orderId || "").trim();
   const token = await downloadToken(env, order);
   const base = String(env.DOWNLOAD_BASE_URL || "https://api.synoptic.pathos.page").replace(/\/+$/, "");
-  return `${base}/download/direct?o=${encodeURIComponent(order)}&t=${token}`;
+  return `${base}/download/${what}?o=${encodeURIComponent(order)}&t=${token}`;
 }
 
 function constantTimeStringEqual(a, b) {
@@ -84,9 +85,9 @@ async function hasValidAppJwt(request, env) {
   return Boolean(await verifyAccessToken(token, secret));
 }
 
-function apkHeaders(obj, filename) {
+function apkHeaders(obj, { filename, type }) {
   const headers = new Headers();
-  headers.set("Content-Type", "application/vnd.android.package-archive");
+  headers.set("Content-Type", type || "application/vnd.android.package-archive");
   headers.set("Content-Disposition", `attachment; filename="${filename}"`);
   headers.set("Cache-Control", "private, no-store");
   headers.set("X-Content-Type-Options", "nosniff");
@@ -95,7 +96,7 @@ function apkHeaders(obj, filename) {
   return headers;
 }
 
-async function serveCurrentApk(request, env, product = PRODUCTS.direct) {
+async function serveCurrentApk(request, env, product) {
   const bucket = env.DOWNLOAD_BUCKET;
   if (!bucket) return jsonResponse({ error: "download_not_configured" }, 503);
   let found;
@@ -107,7 +108,7 @@ async function serveCurrentApk(request, env, product = PRODUCTS.direct) {
     return jsonResponse({ error: "download_unavailable" }, 503);
   }
   if (!found.obj) return jsonResponse({ error: "apk_not_available" }, 404);
-  const headers = apkHeaders(found.obj, product.filename);
+  const headers = apkHeaders(found.obj, product);
   if (request.method === "HEAD") {
     headers.set("Accept-Ranges", "bytes");
     return new Response(null, { status: 200, headers });
@@ -180,7 +181,8 @@ export async function handleDownloadRequest(request, env) {
     return serveCurrentApk(request, env, product);
   }
 
-  if (path !== "/download/direct") return jsonResponse({ error: "not_found" }, 404);
+  const bought = { "/download/planet": PRODUCTS.planet, "/download/direct": PRODUCTS.planet, "/download/mac": PRODUCTS.mac }[path];
+  if (!bought) return jsonResponse({ error: "not_found" }, 404);
   if (request.method !== "GET" && request.method !== "HEAD") {
     return jsonResponse({ error: "method_not_allowed" }, 405);
   }
@@ -206,5 +208,5 @@ export async function handleDownloadRequest(request, env) {
   if (!codeRow) return jsonResponse({ error: "order_not_found" }, 404);
   if (codeRow.revoked_at != null) return jsonResponse({ error: "order_revoked" }, 403);
 
-  return serveCurrentApk(request, env);
+  return serveCurrentApk(request, env, bought);
 }

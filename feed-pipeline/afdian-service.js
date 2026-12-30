@@ -370,21 +370,21 @@ function matchesAllowlist(env, order) {
   return (Array.isArray(order.sku_detail) ? order.sku_detail : []).some((item) => skus.includes(String(item?.sku_id || "")));
 }
 
-function formatAfdianMessage(code, order, redeemDays, downloadUrl, hasEmail = true) {
+function formatAfdianMessage(code, order, redeemDays, links, hasEmail = true) {
   const lines = [
-    "【SynopticWallpaper Pro 3D】",
+    "【天气星球 · 完整版】",
     `激活码：${code}`,
     "授权有效期：激活后长期有效",
   ];
   if (redeemDays > 0) lines.push(`请于发码起 ${redeemDays} 天内完成首次激活`);
   lines.push(
-    hasEmail
-      ? "激活方式：打开 App → 激活 Pro 3D → 填写下单时填写的邮箱 + 此激活码。"
-      : "激活方式：打开 App → 激活 Pro 3D → 填写你常用的邮箱 + 此激活码。订单里没有找到邮箱，首次激活时填写的邮箱会与激活码绑定，请记住它。",
-    "一码绑定 1 台设备；换设备请使用同一邮箱与激活码重新激活。",
+    "激活方式：手机在 App 的“通用”页点“完整版”，Mac 在菜单栏图标里点“完整版”，选“我有激活码”，"
+      + (hasEmail ? "填写下单时填写的邮箱和此激活码。" : "填写你常用的邮箱和此激活码。订单里没有找到邮箱，首次激活时填写的邮箱会与激活码绑定，请记住它。"),
+    "一码用于一台设备；换设备时，在新设备上用同一邮箱和激活码再激活一次。",
     `订单号：${order.out_trade_no}`
   );
-  if (downloadUrl) lines.push(`App 下载：${downloadUrl}`);
+  if (links?.phone) lines.push(`安卓版下载：${links.phone}`);
+  if (links?.mac) lines.push(`Mac 版下载（苹果芯片）：${links.mac}`);
   return lines.join("\n");
 }
 
@@ -547,9 +547,9 @@ export async function processAfdianOrder(order, env, opts = {}) {
 
   const fetchImpl = opts.fetchImpl || fetch;
   const nowSec = Math.floor(nowMs / 1000);
-  const downloadUrl = await signedDownloadUrl(env, outTradeNo);
+  const links = { phone: await signedDownloadUrl(env, outTradeNo), mac: await signedDownloadUrl(env, outTradeNo, "mac") };
   try {
-    await sendAfdianMessage(env, userId, formatAfdianMessage(code, order, redeemDays, downloadUrl, Boolean(eHash)), { fetchImpl, nowSec });
+    await sendAfdianMessage(env, userId, formatAfdianMessage(code, order, redeemDays, links, Boolean(eHash)), { fetchImpl, nowSec });
   } catch (error) {
     const message = String(error?.message || error).slice(0, 200);
     await upsertOrderRecord(db, {

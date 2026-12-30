@@ -163,6 +163,10 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
 
 ## The whole Earth, for the new app
 
+Since 2026-12-31 this server is that of Synoptic Planet: the clock starts only its two jobs, buyers get its packages (`/download/planet` and `/download/mac?o=…&t=…`; the former `/download/direct?o=…` gives the new
+package too), and the pages of synoptic.pathos.page are written by `make-legal.py` from the texts of the app. The former app's jobs `feed-radar.yml` and `feed-models.yml` can still be started by hand, and `/v1`, `/v2` still
+answer, with weather that is no longer renewed. To publish: `publish-direct-apk.py --product planet …`, and for Macs `wrangler r2 object put synoptic-downloads/planet/synoptic-planet.dmg --file=… --remote`.
+
 `feed-planet.yml` packs the weather of the whole Earth in one piece, without regions: `planet/manifest.json`, `planet/1/<hour>-<e|g><run>.syn` (e: ECMWF, g: NOAA GFS), and the
 airports' reports. Dispatched by `synoptic-feed-cron` five minutes past every quarter. The program `planet-pack` is built elsewhere and lies in the private store under
 `tools/`; its checksum is pinned in the workflow. An R2 rule (`expire-planet-1-3d`) deletes `planet/1/` after three days; `planet/pro/` must never have one. The API serves these objects at `/planet/...` to any valid token; `planet/pro/...` to Pro tokens only; `tools/...` to nobody.
