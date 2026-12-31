@@ -76,6 +76,23 @@ jobs:
             done < out/new-fine.txt
             aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/json out/planet/fine.json "s3://$R2_BUCKET/planet/fine.json"
           fi
+      - name: Typhoons, every half an hour
+        continue-on-error: true
+        run: |
+          # Only what is not there counts as nothing; where the store does not answer, the next run tries again and nothing is lost
+          last() {
+            for i in 1 2 3; do
+              if e=$(aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors "s3://$R2_BUCKET/$1" "$2" 2>&1); then return 0; fi
+              case "$e" in *"(404)"*) echo '{}' > "$2"; return 0;; esac
+              sleep 5
+            done
+            echo "$1: the store does not answer"; return 1
+          }
+          last planet/typhoons.json last-typhoons.json
+          timeout 90 python3 feed-pipeline/planet_typhoons.py out last-typhoons.json
+          if [ -f out/planet/typhoons.json ]; then
+            aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/json out/planet/typhoons.json "s3://$R2_BUCKET/planet/typhoons.json"
+          fi
       - name: Lines of cooling and stationary fronts, when there is a newer run
         continue-on-error: true
         run: |

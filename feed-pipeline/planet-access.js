@@ -11,7 +11,7 @@ const RADAR_AGE = HOUR;
 export const hasLicence = (auth) => auth.kind === "jwt" && auth.plan === "pro";
 
 /** What everybody may read, whole or shortened. */
-const LISTS = new Set(["planet/manifest.json", "planet/radar.json", "planet/lines.json"]);
+const LISTS = new Set(["planet/manifest.json", "planet/radar.json", "planet/lines.json", "planet/typhoons.json"]);
 
 /** Whether an object needs a licence at this moment. */
 export function needsLicence(key, nowSec = Date.now() / 1000) {
