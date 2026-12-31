@@ -11,7 +11,7 @@ HERE = Path(__file__).resolve().parent
 RES = HERE.parents[1] / "SynopticPlanet/android/app/src/main/res"
 PAGES = {
     "privacy": ("Privacy Policy", "隐私政策", ["storage", "location", "network", "license", "keys", "permissions", "sharing", "feedback", "retention"]),
-    "terms": ("Terms of Use", "用户条款", ["scope", "license", "full", "data", "map", "keys", "changes", "liability", "contact"]),
+    "terms": ("Terms of Use", "用户条款", ["scope", "license", "full", "data", "map", "keys", "open", "changes", "liability", "contact"]),
     "disclaimer": ("Disclaimer", "免责声明", ["role", "safety", "map", "liability"]),
 }
 STYLE = """:root { color-scheme: light dark; }
