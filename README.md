@@ -7,12 +7,12 @@ their replay-compatible paths may be rewritten when shard bounds change).
 
 ## Public legal pages
 
-- Privacy Policy: https://synoptic.pathos.page/privacy
-- Terms of Use: https://synoptic.pathos.page/terms
-- Landing page: https://synoptic.pathos.page/
+- Privacy Policy: https://synoptic.page/privacy
+- Terms of Use: https://synoptic.page/terms
+- Landing page: https://synoptic.page/
 
 Served by Cloudflare Worker `synoptic-legal` (source `feed-pipeline/legal-worker.js`, config
-`feed-pipeline/wrangler.legal.toml`) on the custom domain `synoptic.pathos.page` in zone
+`feed-pipeline/wrangler.legal.toml`) on the custom domain `synoptic.page` in zone
 `pathos.page`. Deploy with `cd feed-pipeline && wrangler deploy -c wrangler.legal.toml`.
 The pages are minimal bilingual (English + 中文) static HTML with no scripts or external assets,
 and should be kept aligned with the app's in-app Privacy Policy / Terms / Disclaimer pages.

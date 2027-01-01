@@ -54,7 +54,7 @@ async function downloadToken(env, orderId) {
 export async function signedDownloadUrl(env, orderId, what = "planet") {
   const order = String(orderId || "").trim();
   const token = await downloadToken(env, order);
-  const base = String(env.DOWNLOAD_BASE_URL || "https://api.synoptic.pathos.page").replace(/\/+$/, "");
+  const base = String(env.DOWNLOAD_BASE_URL || "https://api.synoptic.page").replace(/\/+$/, "");
   return `${base}/download/${what}?o=${encodeURIComponent(order)}&t=${token}`;
 }
 
