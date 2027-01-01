@@ -821,3 +821,56 @@ test("Creem license keys activate, validate, move devices and reject other produ
     globalThis.fetch = realFetch;
   }
 });
+
+/** Creem with one key in it. */
+function creem(KEY) {
+  const at = { status: "active", instance: null, live: true, up: true, calls: [] };
+  const answer = () => ({ product_id: "prod_test", store_id: "sto_test", status: at.status, key: KEY, expires_at: null, instance: at.instance ? { id: at.instance, status: at.live ? "active" : "deactivated" } : null });
+  at.fetch = async (url, init) => {
+    const action = String(url).split("/").pop(), body = JSON.parse(init.body); at.calls.push({ action, body });
+    const say = (status, data) => new Response(JSON.stringify(data), { status });
+    if (!at.up) return say(503, {});
+    if (body.key !== KEY) return say(404, { message: ["not found"] });
+    if (action === "activate") { if (at.instance && at.live) return say(400, { message: ["Activation limit reached"] }); at.instance = `lki_${at.calls.length}`; at.live = true; return say(200, answer()); }
+    if (action === "deactivate") { at.live = false; return say(200, answer()); }
+    return body.instance_id && body.instance_id !== at.instance ? say(404, {}) : say(200, answer());
+  };
+  return at;
+}
+/** What the app does when a token has run out (licence.rs): it renews, and where that is refused it asks with the key itself. */
+async function renew(env, had, KEY, deviceId) {
+  const r = await post("/auth/refresh", { refreshToken: had.refreshToken, deviceId }, env); if (r.status === 200) return { how: "renewed", ...(await r.json()) };
+  assert.equal(r.status, 401); const a = await post("/auth/activate", { code: KEY, email: "", deviceId, allowRebind: false }, env);
+  return a.status === 200 ? { how: "asked again", ...(await a.json()) } : { how: a.status === 503 ? "cannot be checked" : "gone", error: (await a.json()).error };
+}
+
+test("a refunded Creem key ends within a day, a good one goes on, and nobody pays for an outage", async () => {
+  const env = { ...authEnv(), CREEM_PRODUCT_ID: "prod_test", CREEM_STORE_ID: "sto_test", CREEM_API_BASE: "https://creem.test" }, KEY = "ABCDE-FGHIJ-KLMNO-PQRST-UVWXY", D = "device-aaaaaaaa";
+  const shop = creem(KEY), real = globalThis.fetch, hours = (h) => env.AUTH_DB.db.prepare("UPDATE activation_codes SET creem_checked_at = ?").run(Date.now() - h * 3600e3); globalThis.fetch = shop.fetch;
+  try {
+    let t = await (await post("/auth/activate", { code: KEY, deviceId: D, deviceName: "Anna's Pixel" }, env)).json(); assert.equal(t.plan, "pro");
+    // Creem is not told whose device it is
+    assert.ok(!JSON.stringify(shop.calls).includes("Anna") && !JSON.stringify(shop.calls).includes(D));
+    shop.calls.length = 0; t = await renew(env, t, KEY, D); assert.equal(t.how, "renewed"); assert.equal(shop.calls.length, 0);
+    // A day later: once to Creem, and then again a day without
+    hours(21); t = await renew(env, t, KEY, D); assert.equal(t.how, "asked again"); assert.deepEqual(shop.calls.map((c) => c.action), ["validate"]);
+    t = await renew(env, t, KEY, D); assert.equal(t.how, "renewed"); assert.equal(shop.calls.length, 1);
+    // Creem is down: for some days it goes on, and then it says that it cannot be checked, which is not that the key is bad
+    shop.up = false; hours(48); t = await renew(env, t, KEY, D); assert.equal(t.how, "asked again");
+    hours(8 * 24); assert.equal((await renew(env, t, KEY, D)).how, "cannot be checked");
+    shop.up = true; t = await renew(env, t, KEY, D); assert.equal(t.how, "asked again");
+    // Bought before this was looked at: nothing is known, so it is asked
+    env.AUTH_DB.db.prepare("UPDATE activation_codes SET creem_checked_at = NULL").run(); t = await renew(env, t, KEY, D); assert.equal(t.how, "asked again");
+    // Money back, key disabled
+    shop.status = "disabled"; t = await renew(env, t, KEY, D); assert.equal(t.how, "renewed"); hours(21);
+    const end = await renew(env, t, KEY, D); assert.equal(end.how, "gone"); assert.equal(end.error, "invalid_code");
+    assert.equal((await renew(env, t, KEY, D)).how, "gone");
+    // Disabled by mistake and enabled again
+    shop.status = "active"; assert.equal((await renew(env, t, KEY, D)).how, "asked again");
+  } finally { globalThis.fetch = real; }
+});
+
+test("the other codes are renewed as ever, without a word to Creem", async () => {
+  const env = { ...authEnv(), CREEM_PRODUCT_ID: "prod_test", CREEM_STORE_ID: "sto_test", CREEM_API_BASE: "https://creem.test" }; let asked = 0; const real = globalThis.fetch; globalThis.fetch = async () => { asked++; return new Response("{}", { status: 500 }); };
+  try { addCode(env.AUTH_DB); const t = await (await post("/auth/activate", { code: CODE, email: EMAIL, deviceId: "device-aaaaaaaa" }, env)).json(); assert.equal((await post("/auth/refresh", { refreshToken: t.refreshToken, deviceId: "device-aaaaaaaa" }, env)).status, 200); assert.equal(asked, 0); } finally { globalThis.fetch = real; }
+});

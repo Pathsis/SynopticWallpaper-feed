@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS activation_codes (
   note TEXT,
   created_at INTEGER NOT NULL,
   order_id TEXT,
-  creem_instance_id TEXT
+  creem_instance_id TEXT,
+  creem_checked_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS devices (

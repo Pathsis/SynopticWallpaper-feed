@@ -14,6 +14,9 @@ PAGES = {
     "terms": ("Terms of Use", "用户条款", ["scope", "license", "full", "data", "map", "keys", "open", "changes", "liability", "contact"]),
     "disclaimer": ("Disclaimer", "免责声明", ["role", "safety", "map", "liability"]),
 }
+# Of the site alone: the app has nothing of the kind, and its texts say so
+SITE = {"zh": ("官网访问统计", "上面说的是应用。官网 synoptic.page 使用我们自己架设的 Umami 统计访问量，记录打开的页面、来源网站、浏览器、操作系统、设备类型、语言和大致的国家或地区。它不使用 Cookie，不识别您是谁，也不与应用或激活信息关联，数据不提供给广告商。"),
+        "en": ("Visits to the website", "The above is about the app. The website synoptic.page counts its visits with Umami, which we run ourselves: the page opened, the site you came from, browser, operating system, kind of device, language and approximate country or region. It uses no cookies, does not identify you, is not linked with the app or your licence, and is not given to advertisers.")}
 STYLE = """:root { color-scheme: light dark; }
 body { max-width: 760px; margin: 48px auto; padding: 0 20px; color: #111; background: #fff; font: 16px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", Arial, sans-serif; }
 h1 { font-size: 1.6rem; margin: 0 0 .4rem; }
@@ -39,6 +42,8 @@ def section(lang: str, name: str, title: str, key: str, parts: list[str], t: dic
     out = [f'<section lang="{lang}">', f"<h1>{e(title)}</h1>", f"<p><strong>{e(name)}</strong> · {day}</p>", f"<p>{e(t[key + '_intro'])}</p>"]
     for p in parts:
         out += [f"<h2>{e(t[f'{key}_{p}_title'])}</h2>", f"<p>{e(t[f'{key}_{p}_detail'])}</p>"]
+    if key == "privacy":
+        out += [f"<h2>{e(SITE[lang[:2]][0])}</h2>", f"<p>{e(SITE[lang[:2]][1])}</p>"]
     return "\n".join(out + ["</section>"])
 
 

@@ -223,6 +223,11 @@ async function issueTokens(env, db, codeRow, deviceId, deviceHash, nowMs) {
 
 
 const CREEM_API_DEFAULT = "https://api.creem.io";
+/** How long the answer of Creem about a key holds. After that a renewal is refused once, and the app, which has the key (only its hash is here), asks with it again by itself:
+ * every version of the app does so after a refused renewal. A key that was refunded and disabled ends there. */
+const CREEM_HOLDS_MS = 20 * 60 * 60 * 1000;
+/** While Creem does not answer, whoever had a good answer within so long keeps his licence. */
+const CREEM_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 const CREEM_KEY_RE = /^[A-Za-z0-9]{25}$/;
 
 function creemProductId(env) {
@@ -284,7 +289,7 @@ async function activateCreem(env, db, { rawCode, code, deviceId, deviceName, all
   const codeHash = await sha256Hex(code);
   const deviceHash = await sha256Hex(deviceId);
   const columns =
-    "id, plan, max_devices, expires_at, license_days, redeem_by, revoked_at, email_hash, last_rebind_at, note, creem_instance_id";
+    "id, plan, max_devices, expires_at, license_days, redeem_by, revoked_at, email_hash, last_rebind_at, note, creem_instance_id, creem_checked_at";
   let row = await db
     .prepare(`SELECT ${columns} FROM activation_codes WHERE code_hash = ?`)
     .bind(codeHash)
@@ -306,11 +311,19 @@ async function activateCreem(env, db, { rawCode, code, deviceId, deviceName, all
   const sameActive = Boolean(device && device.revoked_at == null && active.some((d) => d.id === device.id));
 
   if (row && sameActive && row.creem_instance_id) {
-    const checked = await creemCall(env, "validate", { key, instance_id: row.creem_instance_id });
+    let checked;
+    try {
+      checked = await creemCall(env, "validate", { key, instance_id: row.creem_instance_id });
+    } catch (error) {
+      if (!(error instanceof HttpError) || error.status !== 503 || nowMs - Number(row.creem_checked_at || 0) > CREEM_GRACE_MS) throw error;
+      // Nobody who has paid is to suffer for a service that is down; the next renewal asks again
+      return jsonResponse(await issueTokens(env, db, row, device.id, deviceHash, nowMs), 200);
+    }
     if (checked.status === 404 || checked.status === 400) throw new HttpError(400, "invalid_code");
     if (checked.status === 200) {
       if (!creemMatches(env, checked.data)) throw new HttpError(400, "invalid_code");
       if (checked.data.status === "active" && checked.data.instance?.status === "active") {
+        await db.prepare("UPDATE activation_codes SET creem_checked_at = ? WHERE id = ?").bind(nowMs, row.id).run();
         await db
           .prepare("UPDATE devices SET last_seen_at = ?, device_name = ? WHERE id = ?")
           .bind(nowMs, deviceName, device.id)
@@ -341,7 +354,8 @@ async function activateCreem(env, db, { rawCode, code, deviceId, deviceName, all
   }
   const activated = await creemCall(env, "activate", {
     key,
-    instance_name: deviceName || "Synoptic Planet",
+    // Not which device it is: that is nobody's business but the buyer's
+    instance_name: "Synoptic Planet",
   });
   if (activated.status !== 200 && activated.status !== 201) {
     if (/limit|already/i.test(creemMessage(activated))) throw new HttpError(403, "device_limit_reached");
@@ -359,16 +373,16 @@ async function activateCreem(env, db, { rawCode, code, deviceId, deviceName, all
     await db
       .prepare(
         `INSERT INTO activation_codes
-           (id, code_hash, plan, max_devices, expires_at, license_days, redeem_by, revoked_at, email_hash, last_rebind_at, rebind_count, note, created_at, order_id, creem_instance_id)
-         VALUES (?, ?, 'pro', 1, ?, NULL, NULL, NULL, NULL, NULL, 0, 'creem', ?, NULL, ?)`
+           (id, code_hash, plan, max_devices, expires_at, license_days, redeem_by, revoked_at, email_hash, last_rebind_at, rebind_count, note, created_at, order_id, creem_instance_id, creem_checked_at)
+         VALUES (?, ?, 'pro', 1, ?, NULL, NULL, NULL, NULL, NULL, 0, 'creem', ?, NULL, ?, ?)`
       )
-      .bind(id, codeHash, expiresAt, nowMs, instanceId)
+      .bind(id, codeHash, expiresAt, nowMs, instanceId, nowMs)
       .run();
     row = await db.prepare(`SELECT ${columns} FROM activation_codes WHERE code_hash = ?`).bind(codeHash).first();
   } else {
     await db
-      .prepare("UPDATE activation_codes SET expires_at = ?, creem_instance_id = ? WHERE id = ?")
-      .bind(expiresAt, instanceId, row.id)
+      .prepare("UPDATE activation_codes SET expires_at = ?, creem_instance_id = ?, creem_checked_at = ? WHERE id = ?")
+      .bind(expiresAt, instanceId, nowMs, row.id)
       .run();
     row = { ...row, expires_at: expiresAt, creem_instance_id: instanceId };
     for (const old of active) {
@@ -650,7 +664,8 @@ async function refresh(request, env, nowMs = Date.now()) {
     .prepare(
       `SELECT rt.token_hash, rt.revoked_at AS rt_revoked_at, rt.expires_at AS rt_expires_at,
               d.id AS device_id, d.device_hash, d.revoked_at AS device_revoked_at,
-              c.id AS code_id, c.plan, c.expires_at AS code_expires_at, c.revoked_at AS code_revoked_at
+              c.id AS code_id, c.plan, c.expires_at AS code_expires_at, c.revoked_at AS code_revoked_at,
+              c.note AS code_note, c.creem_checked_at
          FROM refresh_tokens rt
          JOIN devices d ON d.id = rt.device_id
          JOIN activation_codes c ON c.id = d.code_id
@@ -667,6 +682,11 @@ async function refresh(request, env, nowMs = Date.now()) {
     (row.code_expires_at != null && row.code_expires_at <= nowMs) ||
     row.device_hash !== deviceHash
   ) {
+    throw new HttpError(401, "invalid_refresh");
+  }
+
+  // Time to hear from Creem whether the key still holds: the app comes back at once with the key itself
+  if (row.code_note === "creem" && creemConfigured(env) && nowMs - Number(row.creem_checked_at || 0) > CREEM_HOLDS_MS) {
     throw new HttpError(401, "invalid_refresh");
   }
 
