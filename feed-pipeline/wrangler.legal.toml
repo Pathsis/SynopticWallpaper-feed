@@ -17,3 +17,14 @@ directory = "../../SynopticPlanet/web/dist"
 [[r2_buckets]]
 binding = "DOWNLOADS"
 bucket_name = "synoptic-downloads"
+
+# So many a minute: from one network (of each file's pieces too), and from all of them at one place of Cloudflare's (site-downloads.js)
+[[ratelimits]]
+name = "DOWNLOAD_EACH"
+namespace_id = "1002"
+simple = { limit = 40, period = 60 }
+
+[[ratelimits]]
+name = "DOWNLOAD_ALL"
+namespace_id = "1003"
+simple = { limit = 600, period = 60 }

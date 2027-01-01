@@ -26,3 +26,31 @@ test("says which version, and only that", async () => {
   assert.equal((await ask("/download/mac", {}, bad)).status, 503);
 });
 test("the texts are where they were", async () => { for (const p of ["/privacy", "/terms", "/disclaimer"]) assert.equal((await ask(p)).status, 200); });
+
+/** Counts as Cloudflare does. */
+const limiter = (most) => { const n = new Map(); return { n, async limit({ key }) { n.set(key, (n.get(key) ?? 0) + 1); return { success: n.get(key) <= most }; } }; };
+const from = (ip, path, env, init = {}) => site.fetch(new Request(`https://synoptic.page${path}`, { ...init, headers: { ...init.headers, "CF-Connecting-IP": ip } }), env);
+
+test("one who asks on and on is sent away, before the store is asked, and the others are not", async () => {
+  const s = store(), env = { DOWNLOADS: s, DOWNLOAD_EACH: limiter(40), DOWNLOAD_ALL: limiter(600) };
+  const all = []; for (let i = 0; i < 300; i++) all.push((await from("203.0.113.7", "/download/android", env)).status);
+  assert.equal(all.filter((x) => x === 200).length, 40); assert.equal(all.at(-1), 429);
+  const before = s.asked.length, r = await from("203.0.113.7", "/download/mac", env); assert.equal(r.status, 429); assert.equal(r.headers.get("Retry-After"), "60"); assert.equal(s.asked.length, before);
+  assert.equal((await from("198.51.100.2", "/download/android", env)).status, 200);
+  // The page still says which version there is
+  assert.equal((await from("203.0.113.7", "/download/latest.json", env)).status, 200);
+});
+test("a program that fetches in sixteen pieces is no attacker", async () => {
+  const env = { DOWNLOADS: store(), DOWNLOAD_EACH: limiter(40), DOWNLOAD_ALL: limiter(600) };
+  for (const p of ["/download/android", "/download/mac"]) for (let i = 0; i < 16; i++) assert.equal((await from("203.0.113.8", p, env, { headers: { Range: `bytes=${i % 10}-${i % 10}` } })).status, 206);
+});
+test("another address of the same house is the same network, and many networks together have a limit too", async () => {
+  const env = { DOWNLOADS: store(), DOWNLOAD_EACH: limiter(40), DOWNLOAD_ALL: limiter(100) };
+  for (let i = 0; i < 40; i++) await from(`2001:db8:1:2::${i.toString(16)}`, "/download/android", env);
+  assert.equal((await from("2001:db8:1:2:ffff::1", "/download/android", env)).status, 429); assert.equal((await from("2001:db8:9:9::1", "/download/android", env)).status, 200);
+  let gone = 0; for (let i = 0; i < 200; i++) gone += (await from(`192.0.2.${i}`, "/download/mac", env)).status === 429; assert.ok(gone >= 140);
+});
+test("where the counting fails people still get their file; the version is asked for once", async () => {
+  const s = store(), broken = { async limit() { throw new Error("x"); } }; for (let i = 0; i < 5; i++) assert.equal((await from("203.0.113.9", "/download/android", { DOWNLOADS: s, DOWNLOAD_EACH: broken, DOWNLOAD_ALL: broken })).status, 200);
+  assert.equal(s.asked.filter((k) => k === "planet/latest.json").length, 1);
+});
