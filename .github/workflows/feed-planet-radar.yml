@@ -14,7 +14,7 @@ concurrency:
 jobs:
   pack:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 14
     env:
       PACKER_SHA256: f1b60ac0480148541cfd67995b2073864f922b8353cf90c8b47c9da8de426c5d
       AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -109,4 +109,26 @@ jobs:
           timeout 150 python3 feed-pipeline/planet_lines.py out last-lines.json
           if [ -f out/planet/lines.json ]; then
             aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/json out/planet/lines.json "s3://$R2_BUCKET/planet/lines.json"
+          fi
+      - name: Blown sand, when there is a newer run of CAMS
+        continue-on-error: true
+        env:
+          CAMS_KEY: ${{ secrets.CAMS_KEY }}
+        run: |
+          # Only what is not there counts as nothing; where the store does not answer, the next run tries again and nothing is lost
+          last() {
+            for i in 1 2 3; do
+              if e=$(aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors "s3://$R2_BUCKET/$1" "$2" 2>&1); then return 0; fi
+              case "$e" in *"(404)"*) echo '{}' > "$2"; return 0;; esac
+              sleep 5
+            done
+            echo "$1: the store does not answer"; return 1
+          }
+          last planet/pro/sand.json last-sand.json
+          timeout 270 python3 feed-pipeline/planet_sand.py out "$PWD/planet-pack" last-sand.json
+          if [ -f out/planet/pro/sand.json ]; then
+            while read -r f; do
+              aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/octet-stream "out/$f" "s3://$R2_BUCKET/$f"
+            done < out/new-sand.txt
+            aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/json out/planet/pro/sand.json "s3://$R2_BUCKET/planet/pro/sand.json"
           fi
