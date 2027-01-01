@@ -171,7 +171,7 @@ airports' reports. Dispatched by `synoptic-feed-cron` five minutes past every qu
 `tools/`; its checksum is pinned in the workflow. An R2 rule (`expire-planet-1-3d`) deletes `planet/1/` after three days; `planet/pro/` must never have one. The API serves these objects at `/planet/...` to any valid token; `planet/pro/...` to Pro tokens only; `tools/...` to nobody.
 
 `feed-planet-radar.yml` (every ten minutes, `planet_radar.py`) puts one radar picture of the whole Earth together, 0.05 degrees a cell: `planet/1/radar-open-<time>.syn` from NOAA MRMS and DWD,
-`planet/1/radar-all-<time>.syn` with RainViewer beneath them, both named in `planet/radar.json`. RainViewer's one colour scale is turned back into strengths by `rainviewer_colors.csv` (its
+`planet/1/radar-all-<time>.syn` with RainViewer beneath them, both named in `planet/radar.json`. Apps from 1.0.44 on take the third, "sky": the first with the rain NOAA makes of the satellites (Enterprise Rain Rate, bucket `noaa-enterprise-rainrate-pds`, some 30 minutes old) where no radar looks; called `radar-open-<a second later>.syn`, for the gateway lets no other name through. RainViewer's one colour scale is turned back into strengths by `rainviewer_colors.csv` (its
 published table); if more than 1 % of the pixels are of other colours its picture is left out. To take RainViewer out, drop the "all" picture.
 `planet/manifest.json` also names the fine dust (`dust`, NOAA GEFS-Aerosols, a byte a quarter degree).
 

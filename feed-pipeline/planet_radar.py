@@ -330,8 +330,8 @@ def satellites(clock: int) -> tuple[int, np.ndarray, np.ndarray]:
 def sky(radars: np.ndarray, at: int, mm: np.ndarray, known: np.ndarray) -> np.ndarray:
     """The radars' picture with the satellites' rain where none of them looks, or only from afar. Where they see none within some 25 km a place is dry by a little more than half: weak rain of
     the model goes, strong rain stays, for they look at the tops of the clouds and miss what falls from low ones; so less towards the winter, and nothing in the depth of it.
-    Chosen by the reports of 50 airports outside of the radars, on one half of the days of July and December 2026, and looked at on the other and in April and October: of what the app shows 50
-    in 100 were true instead of 34 (4,599 pairs), and 59 of 100 rains were shown instead of 62; better in every region and month, in China in December the same."""
+Chosen by the reports of 54 airports outside of the radars, on one half of the days of July and December 2026, and looked at on the other and in April and October (5,676 pairs): of what the
+    app shows 50 in 100 were true instead of 33, and 58 of 100 rains were shown instead of 62; better in every region and month, in China in December the same."""
     top = int(round((NORTH - 70.0) / STEP))
     b = radars.copy()
     part = b[top:top + len(mm)]
