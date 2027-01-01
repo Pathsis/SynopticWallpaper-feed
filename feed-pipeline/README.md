@@ -157,7 +157,7 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
   returns; `ecmwfTemp`/`ecmwfModel` share the `2t` download cache; radar skip checks every recent
   frame; `fetch_ecmwf_with_fallback` keeps the largest `Retry-After`; `clip_west` splits contiguous
   segments; RainViewer thread sessions close; MRMS listing follows `IsTruncated` (bounded pages);
-  typhoon fetch is cached per process. Feed docs list current shard bounds and 10-minute models
+  Feed docs list current shard bounds and 10-minute models
   pack timeout.
 
 ## The whole Earth, for the new app

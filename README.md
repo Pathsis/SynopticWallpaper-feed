@@ -2,7 +2,7 @@
 
 Public pipeline repository for the **SynopticWallpaper / SynopticWallpaper** Android live wallpaper.
 GitHub Actions pack upstream weather data into an app-ready CDN feed: a `manifest.json` plus
-versioned assets (radar/typhoons cached as immutable; GFS/ECMWF assets revalidated hourly because
+versioned assets (radar cached as immutable; GFS/ECMWF assets revalidated hourly because
 their replay-compatible paths may be rewritten when shard bounds change).
 
 ## Public legal pages
@@ -47,7 +47,7 @@ URLs are only retained as migration strings for already-installed prototypes.
 | S3 API endpoint | `https://<CLOUDFLARE_ACCOUNT_ID>.r2.cloudflarestorage.com` |
 | S3 bucket path | `s3://synopticwallaper-feed/` |
 | R2 API token | Account API token `synopticwallaper-feed-upload`, Object Read & Write, scoped to `synopticwallaper-feed` only |
-| Cache policy | radar/typhoon versioned assets `public, max-age=604800, immutable`; `gfs/` and `ecmwf/` assets `public, max-age=3600, must-revalidate` (same paths, safe to rewrite on bounds changes); manifests `public, max-age=60` (API Worker adds auth-aware `private`, `Vary`, `nosniff`) |
+| Cache policy | radar versioned assets `public, max-age=604800, immutable`; `gfs/` and `ecmwf/` assets `public, max-age=3600, must-revalidate` (same paths, safe to rewrite on bounds changes); manifests `public, max-age=60` (API Worker adds auth-aware `private`, `Vary`, `nosniff`) |
 
 R2 credentials are stored **only** as GitHub Actions repository secrets in
 `Pathsis/SynopticWallpaper-feed` — never commit secret keys to this repo:
@@ -125,8 +125,6 @@ curl -sS -H "Authorization: Bearer $FEED_API_TOKEN" https://api.synoptic.pathos.
 
 Nothing is re-uploaded when the upstream cycle has not changed: each run compares with the
 existing manifest loaded from R2 and skips layers whose version is unchanged.
-The typhoon layer also includes the UTC date in its asset path, so an unchanged payload is
-re-uploaded once per day at a fresh immutable URL instead of aging out of R2.
 
 ### Image orientation / geometry invariants
 
@@ -222,8 +220,7 @@ The packer code lives in [`feed-pipeline/`](feed-pipeline/README.md).
   waiting for the next cycle; radar skip requires every window frame, not only the latest; partial
   HRRR frame sets are rejected; all feed HTTP
   downloads enforce a total wall-clock deadline (slow trickle bodies cannot hold a step until its
-  hard timeout); feed tests install `libeccodes0` and Node 22. Feed hardening: `pack_typhoons_layer`
-  caches one NMC fetch per process, RainViewer thread sessions are closed, and `clip_west` keeps
+  hard timeout); feed tests install `libeccodes0` and Node 22. Feed hardening: RainViewer thread sessions are closed, and `clip_west` keeps
   only contiguous line segments.
 
 ### MRMS frame window
@@ -237,5 +234,5 @@ from `existing_regions` and only download/upload the genuinely new frame.
 - R2 mode reads the existing root/region manifests directly from S3/R2 (`get_object`), bypassing the CDN cache; only changed shards/assets are uploaded and root `manifest.json` is rewritten only when the region index/legacy East Asia mirror changes, preserving ETags/304. Concurrent radar/model workflows use separate GitHub concurrency groups and merge layer updates with R2 conditional `If-Match` retries.
 - A transient state read failure aborts instead of synthesising an empty manifest; 404/NoSuchKey is treated as first initialization.
 - GFS/ECMWF/GEFS fields are downloaded and decoded once per run and cropped for every requested region; GFS/ECMWF partial runs keep the previous complete layer.
-- MRMS/DWD equirectangular radar rows are resampled to Mercator-y before colorizing (fixes ~120 km US / ~33 km DWD north shift); HRRR grid-relative winds are rotated to earth coordinates (asset version suffix `v3`); MRMS lists previous UTC day to avoid the 00:00–00:35 gap; ECMWF/RainViewer/typhoon partial failures keep the existing layer rather than degrading manifests.
+- MRMS/DWD equirectangular radar rows are resampled to Mercator-y before colorizing (fixes ~120 km US / ~33 km DWD north shift); HRRR grid-relative winds are rotated to earth coordinates (asset version suffix `v3`); MRMS lists previous UTC day to avoid the 00:00–00:35 gap; ECMWF/RainViewer partial failures keep the existing layer rather than degrading manifests.
 
