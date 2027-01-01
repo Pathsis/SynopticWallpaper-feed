@@ -3,6 +3,7 @@ DWD (Germany and around) and, in a second one for apps before 1.0.41, RainViewer
 
 planet_radar.py OUT PLANET_PACK writes OUT/planet/1/radar-{open,all}-<time>.syn and OUT/planet/radar.json. A cell of 0.05 degrees, from 75 N to 60 S and from 180 W on, is a byte:
 0 no radar sees it, DRY it is seen and dry, less than that (from FAINT on) dry but far from the radars, and above WET how much falls, on the scale of `wet` in the app's models.rs. The app shows the model's rain where nothing is seen.
+In "sky", for apps from 1.0.44 on, the satellites' rain is where no radar looks: NOAA's Enterprise Rain Rate, of GOES, Himawari and Meteosat, free for everybody.
 The list also names the pictures of the last two hours, for the film ("past", the oldest first; its third argument is the list of last time,
 its fourth how many missing ones to make up for).
 RainViewer is only in "all": it can be taken out again by dropping that one.
@@ -14,6 +15,7 @@ import gzip
 import io
 import json
 import math
+import re
 import subprocess
 import sys
 import tarfile
@@ -37,6 +39,10 @@ OLD = 45 * 60
 PAST = 2 * 3600 + 600
 FILL = 4  # so many pictures the film lacks are made up for at each run
 APART = 8 * 60  # at least so long from one picture of the film to the next
+
+SATELLITES = "https://noaa-enterprise-rainrate-pds.s3.amazonaws.com/"
+CLOUDBURST = 0.7  # mm an hour: what the satellites have to see in a cell to be believed
+HALF = 0.6  # how far a dry place of theirs is, at most
 
 LON = (np.arange(NX) + 0.5) * STEP - 180.0
 LAT = NORTH - (np.arange(NY) + 0.5) * STEP
@@ -300,6 +306,78 @@ def pictures(clock: int, meta: dict | None, frame: dict | None, out: Path, packe
     return made
 
 
+def satellites(clock: int) -> tuple[int, np.ndarray, np.ndarray]:
+    """What NOAA makes of the geostationary satellites every ten minutes, some twenty minutes later, from 70 N to 60 S at 0.02 degrees: mm an hour in our cells from 70 N on, and where it knows.
+    Of the files of one time only GLB-5 has all five of them."""
+    import h5py
+    found: list[tuple[str, str]] = []
+    for hour in (clock, clock - 3600):
+        listed = feed.http_get_bytes(SATELLITES + time.strftime("?list-type=2&prefix=BLEND/RainRate-Blend-INST/%Y/%m/%d/%H/", time.gmtime(hour)), timeout=20).decode()
+        found += re.findall(r"<Key>([^<]+GLB-5[^<]*_s(\d{12})[^<]+\.nc)</Key>", listed)
+        if found:
+            break
+    key, stamp = max(found, key=lambda k: k[1])
+    at = int(datetime.strptime(stamp, "%Y%m%d%H%M").replace(tzinfo=timezone.utc).timestamp())
+    with h5py.File(io.BytesIO(feed.http_get_bytes(SATELLITES + key, timeout=60)), "r") as f:
+        data = f["RRQPE"][:6500, :18000]
+    # Five of its cells are two of ours, either way
+    share = np.array([[1, 1, 0.5, 0, 0], [0, 0, 0.5, 1, 1]], np.float32)
+    ours = lambda v: np.einsum("kj,ilj->ilk", share, np.einsum("kj,ijl->ikl", share, v.reshape(1300, 5, 18000)).reshape(2600, 3600, 5)).reshape(2600, NX)
+    known = ours((data >= 0).astype(np.float32))
+    return at, ours(np.where(data >= 0, data * np.float32(0.1), 0).astype(np.float32)) / np.maximum(known, 1e-3), known > 3
+
+
+def sky(radars: np.ndarray, at: int, mm: np.ndarray, known: np.ndarray) -> np.ndarray:
+    """The radars' picture with the satellites' rain where none of them looks, or only from afar. Where they see none within some 25 km a place is dry by a little more than half: weak rain of
+    the model goes, strong rain stays, for they look at the tops of the clouds and miss what falls from low ones; so less towards the winter, and nothing in the depth of it.
+    Chosen by the reports of 50 airports outside of the radars, on one half of the days of July and December 2026, and looked at on the other and in April and October: of what the app shows 50
+    in 100 were true instead of 34 (4,599 pairs), and 59 of 100 rains were shown instead of 62; better in every region and month, in China in December the same."""
+    top = int(round((NORTH - 70.0) / STEP))
+    b = radars.copy()
+    part = b[top:top + len(mm)]
+    # Four of our cells together: finer than that they tell nothing more, and it would be three times as much to fetch
+    mm = mm.reshape(len(mm) // 2, 2, NX // 2, 2).mean(axis=(1, 3)).repeat(2, 0).repeat(2, 1)
+    wet = known & (mm >= CLOUDBURST)
+    n = 2  # cells to either side
+    sums = np.pad(mm, ((n, n), (0, 0)), mode="edge")
+    sums = np.hstack([sums[:, -n:], sums, sums[:, :n]])
+    sums = np.pad(np.cumsum(np.cumsum(sums, 0, dtype=np.float64), 1), ((1, 0), (1, 0)))
+    w = 2 * n + 1
+    about = (sums[w:, w:] - sums[:-w, w:] - sums[w:, :-w] + sums[:-w, :-w]) / (w * w)
+    sun = 23.4 * math.sin(2 * math.pi * (datetime.fromtimestamp(at, timezone.utc).timetuple().tm_yday - 81) / 365)
+    trust = HALF * np.clip((50.0 - np.abs(LAT[top:top + len(mm)] - sun)) / 15.0, 0.0, 1.0)
+    # The byte of which the app makes that trust: smoothstep(FAINT, SURE, byte) in soft.wgsl
+    steps = np.linspace(0, 1, 200)
+    dry = np.rint(FAINT + (SURE - FAINT) * np.interp(trust, steps * steps * (3 - 2 * steps), steps)).astype(np.uint8)
+    dry = np.where(trust > 0, FAINT + (dry - FAINT + 2) // 4 * 4, 0)
+    dry = np.broadcast_to(np.where(trust > 0, dry, 0)[:, None], part.shape)
+    low = part < SURE
+    coarse = (WET + (byte(mm, known, 0).astype(int) - WET + 7) // 15 * 15).clip(WET, 255).astype(np.uint8)  # every second step
+    part[...] = np.where(low & wet, coarse, np.where(low & known & ~wet & (about < 0.02), np.maximum(part, dry), part))
+    return b
+
+
+def with_satellites(clock: int, radars: dict | None, out: Path, packer: str) -> dict | None:
+    """The picture of now with them in it, packed, and what the list says of it."""
+    try:
+        at, mm, known = satellites(clock)
+        if clock - at > 75 * 60:
+            raise RuntimeError(f"{(clock - at) // 60} minutes old")
+        b = np.frombuffer((out / "open.raw").read_bytes(), np.uint8).reshape(NY, NX) if radars else np.zeros((NY, NX), np.uint8)
+        b = sky(b, at, mm, known)
+        newest = radars["at"] if radars else at
+        # Called as the radars' own, a second later, for the gateway knows no other name
+        raw, name = out / "sky.raw", f"planet/1/radar-open-{newest + 1}.syn"
+        raw.write_bytes(b.tobytes())
+        subprocess.run([packer, "plane", str(raw), str(out / name), str(NX), str(NY), str(newest)], check=True)
+    except Exception as e:  # without them there are still the radars
+        print(f"satellites: {type(e).__name__}: {e}")
+        return None
+    size = (out / name).stat().st_size
+    print(f"{name}: {size // 1000} KB, the satellites of {(clock - at) // 60} minutes ago, rain on {(b > WET).mean():.2%}")
+    return {"file": name, "at": newest, "bytes": size, "satellites": at, "from": (radars["from"] if radars else []) + ["NOAA Enterprise Rain Rate"]}
+
+
 def with_new(past: list[dict], new: dict, latest: int) -> list[dict]:
     """The film's pictures with one more: in order, none older than PAST, and none so close to another that it would stutter."""
     kept = [p for p in past if latest - PAST <= p["at"] <= latest and abs(p["at"] - new["at"]) >= APART]
@@ -326,6 +404,7 @@ def main() -> int:
         print(f"RainViewer: {type(e).__name__}: {e}")
         meta, frames = None, []
     now = pictures(clock, meta, frames[-1] if frames else None, out, packer)
+    above = with_satellites(clock, now.get("open"), out, packer)
     if not now:
         return 1
     names = [m["file"] for m in now.values()]
@@ -344,9 +423,9 @@ def main() -> int:
             if kind in now and abs(m["at"] - t) < 600:
                 now[kind]["past"] = with_new(now[kind]["past"], m, now[kind]["at"])
                 names.append(m["file"])
-    made = {"version": 1, "made": clock, "west": -180, "north": NORTH, "step": STEP, "nx": NX, "ny": NY, **now}
+    made = {"version": 1, "made": clock, "west": -180, "north": NORTH, "step": STEP, "nx": NX, "ny": NY, **now, **({"sky": above} if above else {})}
     (out / "planet/radar.json").write_text(json.dumps(made, indent=1))
-    (out / "new-radar.txt").write_text("".join(n + "\n" for n in names))
+    (out / "new-radar.txt").write_text("".join(n + "\n" for n in names + ([above["file"]] if above else [])))
     print("film:", {k: len(m["past"]) for k, m in now.items()})
     return 0
 

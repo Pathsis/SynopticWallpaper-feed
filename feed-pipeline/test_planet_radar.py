@@ -1,4 +1,7 @@
 import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -32,6 +35,31 @@ class PlanetRadar(unittest.TestCase):
         self.assertEqual([p["at"] for p in radar.with_new(past, pic(108500), 108500)], [101200, 108500])
         self.assertEqual(radar.gaps(past, 101200)[0], 99400)
         self.assertEqual(len(radar.gaps([], 200000)), 12)
+
+    def test_the_satellites_fill_what_no_radar_sees(self):
+        b = np.zeros((radar.NY, radar.NX), np.uint8)
+        mm, known = np.zeros((2600, radar.NX), np.float32), np.ones((2600, radar.NX), bool)
+        cell = lambda lon, lat: (int((70 - lat) / 0.05), int((lon + 180) / 0.05))
+        at = lambda a, lon, lat: a[cell(lon, lat)[0] + 100, cell(lon, lat)[1]]
+        b[int((75 - 35) / 0.05) - 20:int((75 - 35) / 0.05) + 20, 2000:2040] = radar.DRY  # a radar that sees nothing falling at 35 N, 79 W
+        for lon, lat in ((114, 30), (-79, 35), (114, -50)):
+            y, x = cell(lon, lat); mm[y - 3:y + 4, x - 3:x + 4] = 10
+        july, january = (int(datetime(2026, m, 5, tzinfo=timezone.utc).timestamp()) for m in (7, 1))
+        a = radar.sky(b, july, mm, known)
+        rain = radar.byte(np.array([[10.0]]), np.array([[True]]))[0, 0]
+        self.assertLessEqual(abs(int(at(a, 114, 30)) - int(rain)), 8)
+        self.assertEqual(at(a, -79, 35), radar.DRY)
+        # Near rain of theirs the model is left alone; far from it a dry place is believed by six tenths, as the app reckons
+        self.assertEqual(at(a, 114, 30.25), 0)
+        t = (int(at(a, 114, 20)) - radar.FAINT) / (radar.SURE - radar.FAINT)
+        self.assertAlmostEqual(t * t * (3 - 2 * t), 0.6, delta=0.03)
+        # Not in winter, and nothing beyond what they see
+        self.assertEqual((at(a, 114, -45), at(radar.sky(b, january, mm, known), 114, 45), a[:100].max()), (0, 0, 0))
+        self.assertEqual(b.max(), radar.DRY)  # the radars' own stays as it was
+
+    def test_without_the_satellites_there_are_still_the_radars(self):
+        with mock.patch.object(radar, "satellites", side_effect=RuntimeError("404")):
+            self.assertIsNone(radar.with_satellites(1_800_000_000, None, Path("."), "none"))
 
 
 if __name__ == "__main__":
