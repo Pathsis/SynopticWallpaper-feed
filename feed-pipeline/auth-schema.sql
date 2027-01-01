@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS activation_codes (
   rebind_count INTEGER NOT NULL DEFAULT 0,
   note TEXT,
   created_at INTEGER NOT NULL,
-  order_id TEXT
+  order_id TEXT,
+  creem_instance_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS devices (

@@ -671,3 +671,153 @@ test("the open doors have a limit for each network; the weather has none, and a 
   assert.equal((await go("/v1/health", "GET", limited(false), "203.0.113.7")).status, 200);
   assert.equal(asked.length, before);
 });
+
+test("Creem license keys activate, validate, move devices and reject other products", async () => {
+  const env = {
+    ...authEnv(),
+    CREEM_PRODUCT_ID: "prod_test",
+    CREEM_STORE_ID: "sto_test",
+    CREEM_API_BASE: "https://creem.test",
+  };
+  const KEY = "ABCDE-FGHIJ-KLMNO-PQRST-UVWXY";
+  const licenses = new Map();
+  const calls = [];
+  const licenseFor = (key, product = "prod_test", status) => {
+    const entry = licenses.get(key);
+    if (!entry) return null;
+    return {
+      id: "lk_test",
+      object: "license",
+      mode: "live",
+      product_id: entry.product,
+      store_id: "sto_test",
+      status: status || entry.status || "active",
+      key,
+      activation: entry.instance ? 1 : 0,
+      activation_limit: 1,
+      expires_at: null,
+      created_at: new Date().toISOString(),
+      instance: entry.instance
+        ? {
+            id: entry.instance,
+            object: "license-instance",
+            mode: "live",
+            name: "test",
+            status: entry.instanceStatus,
+            created_at: new Date().toISOString(),
+          }
+        : null,
+    };
+  };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const action = String(url).split("/").pop();
+    const body = JSON.parse(init.body || "{}");
+    calls.push({ action, body });
+    const respond = (status, data) =>
+      new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+    if (action === "activate") {
+      const entry = licenses.get(body.key);
+      if (!entry) return respond(404, { status: 404, error: "Bad Request", message: ["License key not found"] });
+      if (entry.product !== "prod_test") {
+        if (!entry.instance || entry.instanceStatus !== "active") {
+          entry.instance = "lki_other";
+          entry.instanceStatus = "active";
+          return respond(200, licenseFor(body.key));
+        }
+        return respond(400, { status: 400, error: "Bad Request", message: ["Activation limit reached"] });
+      }
+      if (entry.instance && entry.instanceStatus === "active") {
+        return respond(400, { status: 400, error: "Bad Request", message: ["Activation limit reached"] });
+      }
+      entry.instance = `lki_${calls.length}`;
+      entry.instanceStatus = "active";
+      return respond(200, licenseFor(body.key));
+    }
+    if (action === "validate") {
+      const entry = licenses.get(body.key);
+      if (!entry) return respond(404, { status: 404, error: "Bad Request", message: ["License key not found"] });
+      if (body.instance_id && entry.instance && body.instance_id !== entry.instance) {
+        return respond(404, { status: 404, error: "Bad Request", message: ["License instance not found"] });
+      }
+      return respond(200, licenseFor(body.key));
+    }
+    if (action === "deactivate") {
+      const entry = licenses.get(body.key);
+      if (!entry) return respond(404, { status: 404, error: "Bad Request", message: ["License key not found"] });
+      if (entry.instance && entry.instance === body.instance_id && entry.instanceStatus === "active") {
+        entry.instanceStatus = "deactivated";
+        return respond(200, licenseFor(body.key));
+      }
+      return respond(400, { status: 400, error: "Bad Request", message: ["License instance is not active"] });
+    }
+    return respond(404, { status: 404, message: ["Not found"] });
+  };
+  try {
+    licenses.set(KEY, { product: "prod_test", instance: null, instanceStatus: null });
+
+    // A key without hyphens is normalized, and no email is needed for a Creem key.
+    const first = await post("/auth/activate", { code: KEY.replaceAll("-", "").toLowerCase(), deviceId: "device-aaaaaaaa", deviceName: "Fold5" }, env);
+    assert.equal(first.status, 200, JSON.stringify(await first.clone().json()));
+    const firstBody = await first.json();
+    assert.equal(firstBody.plan, "pro");
+    assert.ok((await verifyAccessToken(firstBody.accessToken, JWT_SECRET))?.plan === "pro");
+    assert.equal(calls.filter((c) => c.action === "activate").length, 1);
+    const row = env.AUTH_DB.db.prepare("SELECT * FROM activation_codes").get();
+    assert.equal(row.note, "creem");
+    assert.equal(row.creem_instance_id, licenses.get(KEY).instance);
+
+    // Asking again on the same device validates the stored instance and does not create another activation.
+    calls.length = 0;
+    const again = await post("/auth/activate", { code: KEY, deviceId: "device-aaaaaaaa", allowRebind: false }, env);
+    assert.equal(again.status, 200);
+    assert.equal(calls.filter((c) => c.action === "activate").length, 0);
+    assert.ok(calls.some((c) => c.action === "validate" && c.body.instance_id === row.creem_instance_id));
+
+    // Silent recovery on another device never kicks out the active one.
+    const stolen = await post("/auth/activate", { code: KEY, deviceId: "device-bbbbbbbb", allowRebind: false }, env);
+    assert.equal(stolen.status, 403);
+    assert.equal((await stolen.json()).error, "device_revoked");
+    assert.equal(licenses.get(KEY).instance, row.creem_instance_id);
+
+    // Typing the key on another device moves it: Creem's old activation is freed, old tokens stop working.
+    const moved = await post("/auth/activate", { code: KEY, deviceId: "device-bbbbbbbb", deviceName: "Mac", allowRebind: true }, env);
+    assert.equal(moved.status, 200);
+    const oldRefresh = await post("/auth/refresh", { refreshToken: firstBody.refreshToken, deviceId: "device-aaaaaaaa" }, env);
+    assert.equal(oldRefresh.status, 401);
+    assert.equal(env.AUTH_DB.db.prepare("SELECT COUNT(*) AS n FROM devices WHERE revoked_at IS NULL").get().n, 1);
+    assert.notEqual(licenses.get(KEY).instance, row.creem_instance_id);
+
+    // Returning to the old device also works and moves the key back.
+    const back = await post("/auth/activate", { code: KEY, deviceId: "device-aaaaaaaa", allowRebind: true }, env);
+    assert.equal(back.status, 200);
+
+    // A key from another product or another store is refused before it can be activated.
+    const OTHER = "ZZZZZ-YYYYY-XXXXX-WWWWW-VVVVV";
+    licenses.set(OTHER, { product: "prod_other", instance: null, instanceStatus: null });
+    const foreign = await post("/auth/activate", { code: OTHER, deviceId: "device-cccccccc" }, env);
+    assert.equal(foreign.status, 400);
+    assert.equal((await foreign.json()).error, "invalid_code");
+    assert.equal(licenses.get(OTHER).instance, null);
+
+    // A disabled key is refused, even for a device that had it before.
+    licenses.get(KEY).status = "disabled";
+    const disabled = await post("/auth/activate", { code: KEY, deviceId: "device-aaaaaaaa", allowRebind: false }, env);
+    assert.equal(disabled.status, 400);
+    assert.equal((await disabled.json()).error, "invalid_code");
+    licenses.get(KEY).status = "active";
+
+    // An unknown key is just an invalid code.
+    const missing = await post("/auth/activate", { code: "NOPE-NOPE-NOPE-NOPE-NOPE", deviceId: "device-dddddddd" }, env);
+    assert.equal(missing.status, 400);
+    assert.equal((await missing.json()).error, "invalid_code");
+
+    // Creem being down or rate limiting keeps the customer on the last good answer (503 -> app's retry wording).
+    globalThis.fetch = async () => new Response("{}", { status: 429 });
+    const limited = await post("/auth/activate", { code: "NEWKEY-NEWKE-NEWKE-NEWKE-NEWKE", deviceId: "device-eeeeeeee" }, env);
+    assert.equal(limited.status, 503);
+    assert.equal((await limited.json()).error, "license_unavailable");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

@@ -38,5 +38,10 @@ simple = { limit = 60, period = 60 }
 AFDIAN_ALLOWED_PLAN_IDS = "e1256124021e11f2a88152540083324c"
 AFDIAN_ALLOWED_SKU_IDS = "e128cfa8021e11f284d752540083324c"
 
+# The product sold in English through Creem: license keys are checked with Creem's key-only API and
+# only keys of this store and product are accepted.
+CREEM_PRODUCT_ID = "prod_6LaWZdE95a6QS5sqElfV9f"
+CREEM_STORE_ID = "sto_7aZcqGIUJfHhjKZu3Cdhim"
+
 [triggers]
 crons = ["*/10 * * * *"]

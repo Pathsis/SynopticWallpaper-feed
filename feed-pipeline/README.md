@@ -29,7 +29,7 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
 | `GET /auth/health` | 返回 `{ok:true, service:"synoptic-auth"}` |
 | `POST /auth/trial` | `{deviceId, deviceName?}` → 每台设备一次的 3 天 Pro 试用（`activation_codes` 中 `id=trial_<设备哈希>`、`note=trial`，不能用激活码兑换）。**点击/首次请求即写入 `expires_at = now + 3 天` 并开始计时**；重复请求（含旧客户端可能传入的 `begin` 字段）不会延长，响应固定带 `trial:true, trialBegun:true` 以兼容 2.3.23–2.3.28；用完返回 403 `trial_used`；同一网络（IPv4 或 IPv6 /64）每天最多 20 台新设备，超过返回 429 `trial_limit`，只存每日变化的带密钥哈希，两天后删除 |
 | `POST /auth/guest` | `{deviceId}` → 免登录免费 2D 用 guest JWT（`plan=free`，12h，不写 D1） |
-| `POST /auth/activate` | `{code, email, deviceId, deviceName?, allowRebind?}` → 校验激活码哈希、预绑定邮箱哈希、有效期、一机一码自动换绑（24h 冷却），返回 `accessToken`、`refreshToken`、`accessExpiresAt`、`plan`、`licenseExpiresAt`；`allowRebind:false`（静默恢复，默认 `true` 兼容旧客户端）在设备已被淘汰/新设备撞上限时只返回 `403 device_revoked`，绝不反踢当前活跃设备 |
+| `POST /auth/activate` | `{code, email, deviceId, deviceName?, allowRebind?}` → 校验激活码哈希、预绑定邮箱哈希、有效期、一机一码自动换绑（24h 冷却），返回 `accessToken`、`refreshToken`、`accessExpiresAt`、`plan`、`licenseExpiresAt`；`allowRebind:false`（静默恢复，默认 `true` 兼容旧客户端）在设备已被淘汰/新设备撞上限时只返回 `403 device_revoked`，绝不反踢当前活跃设备。D1 找不到且配置了 `CREEM_PRODUCT_ID`/`CREEM_STORE_ID` 时按 Creem 许可证密钥处理：用密钥单独调 `api.creem.io/v1/client/licenses/{validate,activate,deactivate}`（不需要 Creem API key，产品需开启“允许应用在没有 API 密钥的情况下检查密钥”），核对商店和产品 ID；首次激活写入 `note='creem'` 的 `activation_codes` 行和 `creem_instance_id`，同设备只 validate，换设备先 deactivate 旧实例再 activate；Creem 429/5xx 返回 503 `license_unavailable`（客户端保留上次结果），邮箱对 Creem 密钥可为空 |
 | `POST /auth/refresh` | `{refreshToken, deviceId}` → 轮换 refresh token 并返回新令牌；重放旧 token、设备不匹配、吊销/过期返回 401 |
 | `GET /afdian/health` | 返回 `{ok:true, service:"synoptic-afdian", configured}`（不泄露密钥） |
 | `POST /afdian/webhook` | 爱发电订单 Webhook：RSA-SHA256 验签（若签名缺失/不匹配则强制用 OpenAPI `query-order` 反查权威订单；控制台样例测试单仅返回 `ec:200` 不发码）→ 从订单自定义信息/留言提取买家邮箱 → 按订单号派生一单一码 → 预绑定 `email_hash` 写入 D1（14 天授权从首次激活起算）→ 调用爱发电 `send-msg` 自动私信把激活码 + 签名 APK 下载链接发给买家 |
@@ -44,6 +44,7 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
   wrangler d1 execute synoptic-auth --file=auth-migrations/20261228-license-days.sql --remote
   wrangler d1 execute synoptic-auth --file=auth-migrations/20261228-redeem-by.sql --remote
   wrangler d1 execute synoptic-auth --file=auth-migrations/20261229-trial-claims.sql --remote
+  wrangler d1 execute synoptic-auth --file=auth-migrations/20270102-creem.sql --remote
   ```
   对应 `order_id`/`afdian_orders`、`license_days`、`redeem_by`、`trial_claims`；`trial_claims` 缺失时 `POST /auth/trial` 会返回 503 `trial_limit_unavailable` 而不是绕过网络限流。
 - `allowRebind` 语义：手动激活传 `allowRebind:true`（或省略），被淘汰的旧设备（同 `deviceId`）需等待 24h 冷却后才可手动重新绑定并吊销当前设备；客户端静默恢复（刷新失败后用保存的邮箱+激活码重激活）传 `allowRebind:false`，旧设备只得到 `403 device_revoked`，不会把新手机踢下线。
@@ -57,6 +58,7 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
 - 爱发电商品配置：售卖商品（`product_type=1`，最低 ¥1）；开启“自定义信息收集”加必填“邮箱”字段，并提示买家下单时在留言/自定义信息填激活邮箱；**不要启用自动随机回复**。Webhook URL 配到 `https://api.synoptic.page/afdian/webhook`。
 - 授权期限：爱发电订单**激活后长期有效（永久）**：发码时 `expires_at=NULL`、`license_days=NULL`，只写 `redeem_by = now + AFDIAN_REDEEM_DAYS（默认 14 天）`；未在发码起 14 天内首次激活的码返回 `invalid_code`，已激活的同一邮箱+码之后仍可换绑/重新激活。手动 `auth-codes.py --days N` 仍是发码起算的定期授权，`--license-days 14` 为可选的激活起算模式。
 - 可选环境变量：`AFDIAN_REDEEM_DAYS`（默认 `14`，首次激活期限；`0` 表示不限期）、`AFDIAN_ALLOWED_SKU_IDS` / `AFDIAN_ALLOWED_PLAN_IDS`（逗号分隔，在 `wrangler.toml` 的 `[vars]` 中；订单的商品编号或型号编号对上任意一个即发码，其他商品的订单只记日志。新增商品或型号要先加进来再上架）、`AFDIAN_RECONCILE_PAGES`（默认 2）、`AFDIAN_RECONCILE_LIMIT`（默认 20）、`DOWNLOAD_BASE_URL`（默认 `https://api.synoptic.pathos.page`）、`DOWNLOAD_SECRET`（未设置时回退 `AUTH_CODE_SECRET`/`AUTH_JWT_SECRET`，设置了请保持稳定，否则旧下载链接失效）。
+- Creem 英文购买：`[vars]` 的 `CREEM_PRODUCT_ID = "prod_6LaWZdE95a6QS5sqElfV9f"`、`CREEM_STORE_ID = "sto_7aZcqGIUJfHhjKZu3Cdhim"`（公开标识，不是密钥）；`CREEM_API_BASE` 可选，默认 `https://api.creem.io`。产品若改为测试模式测试，需同时换这两个值并把 `CREEM_API_BASE` 设为 `https://test-api.creem.io`。许可证密钥只以 SHA-256 作为 `code_hash` 保存，D1 不存明文密钥。
 - 直接分发 APK 托管与上传（新版本覆盖同一 key）：
   ```sh
   wrangler r2 bucket create synoptic-downloads   # 仅首次

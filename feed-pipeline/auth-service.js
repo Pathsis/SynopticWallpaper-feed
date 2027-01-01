@@ -221,27 +221,213 @@ async function issueTokens(env, db, codeRow, deviceId, deviceHash, nowMs) {
   };
 }
 
+
+const CREEM_API_DEFAULT = "https://api.creem.io";
+const CREEM_KEY_RE = /^[A-Za-z0-9]{25}$/;
+
+function creemProductId(env) {
+  return String(env.CREEM_PRODUCT_ID || "").trim();
+}
+function creemStoreId(env) {
+  return String(env.CREEM_STORE_ID || "").trim();
+}
+function creemConfigured(env) {
+  return Boolean(creemProductId(env) && creemStoreId(env));
+}
+/** Creem keys look like ABCDE-FGHIJ-KLMNO-PQRST-UVWXY; let a pasted key without hyphens through too. */
+function creemKey(raw) {
+  const key = String(raw || "").trim().toUpperCase();
+  return CREEM_KEY_RE.test(key) ? key.replace(/(.{5})(?=.)/g, "$1-") : key;
+}
+async function creemCall(env, action, payload) {
+  const base = String(env.CREEM_API_BASE || CREEM_API_DEFAULT).replace(/\/+$/, "");
+  let response;
+  try {
+    response = await fetch(`${base}/v1/client/licenses/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  } catch (error) {
+    console.error("creem request failed", error?.message || error);
+    throw new HttpError(503, "license_unavailable");
+  }
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+  // 429 and 5xx say nothing about the license: the app keeps its last good answer.
+  if (response.status === 429 || response.status >= 500) throw new HttpError(503, "license_unavailable");
+  return { status: response.status, data };
+}
+function creemMatches(env, license) {
+  return Boolean(
+    creemConfigured(env) &&
+      license &&
+      typeof license === "object" &&
+      String(license.product_id || "") === creemProductId(env) &&
+      String(license.store_id || "") === creemStoreId(env)
+  );
+}
+function creemMessage(result) {
+  const message = result?.data?.message;
+  return Array.isArray(message) ? message.join(" ") : typeof message === "string" ? message : "";
+}
+
+/** A key bought through Creem: the key alone is the licence, Creem remembers the device it is active on. */
+async function activateCreem(env, db, { rawCode, code, deviceId, deviceName, allowRebind, nowMs }) {
+  if (!creemConfigured(env)) throw new HttpError(400, "invalid_code");
+  const key = creemKey(rawCode);
+  if (key.length < 8 || key.length > 128) throw new HttpError(400, "invalid_code");
+  const codeHash = await sha256Hex(code);
+  const deviceHash = await sha256Hex(deviceId);
+  const columns =
+    "id, plan, max_devices, expires_at, license_days, redeem_by, revoked_at, email_hash, last_rebind_at, note, creem_instance_id";
+  let row = await db
+    .prepare(`SELECT ${columns} FROM activation_codes WHERE code_hash = ?`)
+    .bind(codeHash)
+    .first();
+  if (row && (row.revoked_at != null || (row.expires_at != null && row.expires_at <= nowMs))) {
+    throw new HttpError(400, "invalid_code");
+  }
+  if (row && row.note !== "creem") throw new HttpError(400, "invalid_code");
+
+  let device = row
+    ? await db
+        .prepare("SELECT id, revoked_at FROM devices WHERE code_id = ? AND device_hash = ?")
+        .bind(row.id, deviceHash)
+        .first()
+    : null;
+  const active = row
+    ? (await db.prepare("SELECT id FROM devices WHERE code_id = ? AND revoked_at IS NULL").bind(row.id).all())?.results || []
+    : [];
+  const sameActive = Boolean(device && device.revoked_at == null && active.some((d) => d.id === device.id));
+
+  if (row && sameActive && row.creem_instance_id) {
+    const checked = await creemCall(env, "validate", { key, instance_id: row.creem_instance_id });
+    if (checked.status === 404 || checked.status === 400) throw new HttpError(400, "invalid_code");
+    if (checked.status === 200) {
+      if (!creemMatches(env, checked.data)) throw new HttpError(400, "invalid_code");
+      if (checked.data.status === "active" && checked.data.instance?.status === "active") {
+        await db
+          .prepare("UPDATE devices SET last_seen_at = ?, device_name = ? WHERE id = ?")
+          .bind(nowMs, deviceName, device.id)
+          .run();
+        return jsonResponse(await issueTokens(env, db, row, device.id, deviceHash, nowMs), 200);
+      }
+      if (checked.data.status === "disabled" || checked.data.status === "expired") {
+        throw new HttpError(400, "invalid_code");
+      }
+    }
+  }
+
+  // Moving the key to another device (or back after a move) needs the explicit rebind sent when a key is typed in.
+  const otherActive = active.some((d) => !device || d.id !== device.id);
+  if ((otherActive || (device && device.revoked_at != null)) && !allowRebind) {
+    throw new HttpError(403, "device_revoked");
+  }
+
+  // Check the key belongs to this store and product before touching its activation slot.
+  const known = await creemCall(env, "validate", { key });
+  if (known.status === 404 || known.status === 400) throw new HttpError(400, "invalid_code");
+  if (known.status !== 200 || !creemMatches(env, known.data)) throw new HttpError(400, "invalid_code");
+  if (known.data.status === "disabled" || known.data.status === "expired") throw new HttpError(400, "invalid_code");
+
+  if (row?.creem_instance_id) {
+    // Free the old device's slot; one that Creem already dropped is fine.
+    await creemCall(env, "deactivate", { key, instance_id: row.creem_instance_id });
+  }
+  const activated = await creemCall(env, "activate", {
+    key,
+    instance_name: deviceName || "Synoptic Planet",
+  });
+  if (activated.status !== 200 && activated.status !== 201) {
+    if (/limit|already/i.test(creemMessage(activated))) throw new HttpError(403, "device_limit_reached");
+    throw new HttpError(400, "invalid_code");
+  }
+  if (!creemMatches(env, activated.data) || activated.data.status !== "active" || !activated.data.instance?.id) {
+    throw new HttpError(400, "invalid_code");
+  }
+  const instanceId = String(activated.data.instance.id);
+  const until = activated.data.expires_at ? Date.parse(activated.data.expires_at) : NaN;
+  const expiresAt = Number.isFinite(until) && until > nowMs ? until : null;
+
+  if (!row) {
+    const id = `creem_${codeHash.slice(0, 24)}`;
+    await db
+      .prepare(
+        `INSERT INTO activation_codes
+           (id, code_hash, plan, max_devices, expires_at, license_days, redeem_by, revoked_at, email_hash, last_rebind_at, rebind_count, note, created_at, order_id, creem_instance_id)
+         VALUES (?, ?, 'pro', 1, ?, NULL, NULL, NULL, NULL, NULL, 0, 'creem', ?, NULL, ?)`
+      )
+      .bind(id, codeHash, expiresAt, nowMs, instanceId)
+      .run();
+    row = await db.prepare(`SELECT ${columns} FROM activation_codes WHERE code_hash = ?`).bind(codeHash).first();
+  } else {
+    await db
+      .prepare("UPDATE activation_codes SET expires_at = ?, creem_instance_id = ? WHERE id = ?")
+      .bind(expiresAt, instanceId, row.id)
+      .run();
+    row = { ...row, expires_at: expiresAt, creem_instance_id: instanceId };
+    for (const old of active) {
+      if (old.id === device?.id && device?.revoked_at == null) continue;
+      await db.prepare("UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").bind(nowMs, old.id).run();
+      await db
+        .prepare("UPDATE refresh_tokens SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL")
+        .bind(nowMs, old.id)
+        .run();
+    }
+  }
+
+  if (device) {
+    await db
+      .prepare("UPDATE devices SET revoked_at = NULL, last_seen_at = ?, device_name = ? WHERE id = ?")
+      .bind(nowMs, deviceName, device.id)
+      .run();
+  } else {
+    const newId = `dev_${crypto.randomUUID()}`;
+    await db
+      .prepare(
+        `INSERT INTO devices (id, code_id, device_hash, device_name, bound_at, last_seen_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL)`
+      )
+      .bind(newId, row.id, deviceHash, deviceName, nowMs, nowMs)
+      .run();
+    device = { id: newId };
+  }
+  const tokens = await issueTokens(env, db, row, device.id, deviceHash, nowMs);
+  return jsonResponse(tokens, 200);
+}
+
 async function activate(request, env, nowMs = Date.now()) {
   const db = requireConfig(env);
   const body = await readJsonBody(request);
-  const code = normalizeActivationCode(body.code);
+  const rawCode = String(body.code || "").trim();
+  const code = normalizeActivationCode(rawCode);
   const email = normalizeEmail(body.email);
   const deviceId = String(body.deviceId || "").trim();
   const deviceName = String(body.deviceName || "").trim().slice(0, 80);
   const allowRebind = body.allowRebind !== false;
   if (code.length < 8 || code.length > CODE_MAX_LEN) throw new HttpError(400, "invalid_code");
-  if (!isValidEmail(email)) throw new HttpError(400, "invalid_email");
   if (!DEVICE_ID_RE.test(deviceId)) throw new HttpError(400, "invalid_device");
 
   const codeHash = await sha256Hex(code);
-  const eHash = await emailHash(env, email);
-  const deviceHash = await sha256Hex(deviceId);
   const codeRow = await db
     .prepare(
-      "SELECT id, plan, max_devices, expires_at, license_days, redeem_by, revoked_at, email_hash, last_rebind_at FROM activation_codes WHERE code_hash = ?"
+      "SELECT id, plan, max_devices, expires_at, license_days, redeem_by, revoked_at, email_hash, last_rebind_at, note, creem_instance_id FROM activation_codes WHERE code_hash = ?"
     )
     .bind(codeHash)
     .first();
+  // Keys sold through Creem (or a row already made for one) are handed to its own path; an unknown
+  // key may be a Creem key bought a moment ago.
+  if ((codeRow && codeRow.note === "creem") || (!codeRow && creemConfigured(env))) {
+    return await activateCreem(env, db, { rawCode, code, deviceId, deviceName, allowRebind, nowMs });
+  }
+  if (!isValidEmail(email)) throw new HttpError(400, "invalid_email");
+  const eHash = await emailHash(env, email);
+  const deviceHash = await sha256Hex(deviceId);
   if (!codeRow || codeRow.revoked_at != null || (codeRow.expires_at != null && codeRow.expires_at <= nowMs)) {
     throw new HttpError(400, "invalid_code");
   }
