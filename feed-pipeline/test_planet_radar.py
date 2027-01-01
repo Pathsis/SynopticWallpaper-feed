@@ -54,3 +54,55 @@ def test_dry_is_believed_less_towards_the_edge_of_the_radars():
     row = np.argmin(np.abs(radar.LAT - 40.0))
     assert abs(int(b[row, -60]) - int(b[row, 59])) <= 4
     assert b[seen & (mm == 0)].max() == radar.DRY and b[~seen].max() == 0
+
+
+def test_europe_by_its_own_grid(tmp_path, monkeypatch):
+    import h5py
+    proj = "+proj=laea +lat_0=55.0 +lon_0=10.0 +x_0=1950000.0 +y_0=-2100000.0 +units=m +ellps=WGS84"
+    import pyproj
+    p = pyproj.Proj(proj)
+    x0, y0 = p(8.0, 52.0)
+    lon, lat = p(x0, y0, inverse=True)
+    data = np.full((300, 300), -8888000.0)
+    data[:, 150:] = 30.0  # rain in the east
+    data[:20] = -9999000.0  # not seen in the north
+    data[100, 50] = 60.0  # a mast
+    with h5py.File(tmp_path / "a.h5", "w") as f:
+        f["dataset1/data1/data"] = data
+        f.create_group("dataset1/data1/what").attrs.update({"gain": 1.0, "offset": 0.0, "nodata": -9999000.0, "undetect": -8888000.0})
+        f.create_group("where").attrs.update({"projdef": np.bytes_(proj), "UL_lon": lon, "UL_lat": lat, "xscale": 1000.0})
+    asked = []
+    monkeypatch.setattr(radar.feed, "http_head_ok", lambda url: asked.append(url) or len(asked) == 3)
+    monkeypatch.setattr(radar.feed, "http_get_bytes", lambda url, timeout=0: (tmp_path / "a.h5").read_bytes())
+    at, mm, seen, r, c = radar.opera(1_798_792_620)
+    assert at == 1_798_792_500 - 3 * 300 and asked[2].endswith("OPERA%4020270101T0820%400%40DBZH.h5")
+    def there(x, y):
+        o, a = p(x0 + x * 1000, y0 - y * 1000, inverse=True)
+        k = int((radar.NORTH - a) / radar.STEP) - r.start, int((o + 180) / radar.STEP) - c.start
+        return float(mm[k]), bool(seen[k])
+    assert there(220, 150)[1] and abs(there(220, 150)[0] - 2.73) < 0.1
+    assert there(50, 100) == (0.0, True) and there(100, 200) == (0.0, True) and not there(100, 8)[1] and not there(600, 100)[1]
+
+
+def test_japan_by_its_colours(monkeypatch):
+    import io, json
+    from PIL import Image
+    tile = np.zeros((256, 256, 4), np.uint8)
+    tile[:, 128:] = (33, 140, 255, 255)
+    b = io.BytesIO(); Image.fromarray(tile).save(b, "PNG")
+    lists = json.dumps([{"basetime": "20270101083500", "validtime": "20270101083500"}, {"basetime": "20270101083000", "validtime": "20270101083000"}, {"basetime": "20270101083000", "validtime": "20270101083500"}]).encode()
+    monkeypatch.setattr(radar.feed, "http_get_bytes", lambda url, timeout=0: lists if url.endswith("json") else b.getvalue())
+    at, mm, seen, r, c = radar.jma(1_798_792_300)
+    assert at == 1_798_792_200
+    k = lambda la, lo: (int((radar.NORTH - la) / radar.STEP) - r.start, int((lo + 180) / radar.STEP) - c.start)
+    # A tile is 5.625 degrees wide: dry in its western half
+    assert mm[k(36.0, 136.0)] == 0.0 and mm[k(36.0, 139.5)] == 7.0 and seen[k(36.0, 139.5)] and not seen[k(46.0, 130.0)] and mm[k(46.0, 130.0)] == 0.0
+    tile[:] = (1, 2, 3, 255)
+    b2 = io.BytesIO(); Image.fromarray(tile).save(b2, "PNG")
+    monkeypatch.setattr(radar.feed, "http_get_bytes", lambda url, timeout=0: lists if url.endswith("json") else b2.getvalue())
+    try:
+        radar.jma(1_798_792_300)
+    except RuntimeError as e:
+        assert "colours" in str(e)
+    else:
+        raise AssertionError("other colours were taken for none")

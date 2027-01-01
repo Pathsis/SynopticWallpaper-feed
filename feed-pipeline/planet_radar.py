@@ -1,4 +1,5 @@
-"""One radar picture of the whole Earth for the new app: NOAA MRMS (USA), DWD (Germany and around) and, in a second one, RainViewer beneath them.
+"""One radar picture of the whole Earth for the new app: NOAA MRMS (USA), EUMETNET OPERA (Europe), the Japan Meteorological Agency,
+DWD (Germany and around) and, in a second one for apps before 1.0.41, RainViewer beneath MRMS and DWD.
 
 planet_radar.py OUT PLANET_PACK writes OUT/planet/1/radar-{open,all}-<time>.syn and OUT/planet/radar.json. A cell of 0.05 degrees, from 75 N to 60 S and from 180 W on, is a byte:
 0 no radar sees it, DRY it is seen and dry, less than that (from FAINT on) dry but far from the radars, and above WET how much falls, on the scale of `wet` in the app's models.rs. The app shows the model's rain where nothing is seen.
@@ -41,9 +42,9 @@ LON = (np.arange(NX) + 0.5) * STEP - 180.0
 LAT = NORTH - (np.arange(NY) + 0.5) * STEP
 
 
-def rate(dbz: np.ndarray) -> np.ndarray:
-    """Millimetres an hour (Marshall and Palmer); nothing below 12 dBZ, which seldom reaches the ground."""
-    return np.where(dbz < 12.0, 0.0, (10.0 ** (np.clip(dbz, -30, 60) / 10.0) / 200.0) ** (1.0 / 1.6)).astype(np.float32)
+def rate(dbz: np.ndarray, least: float = 12.0) -> np.ndarray:
+    """Millimetres an hour (Marshall and Palmer); nothing below `least`, which seldom reaches the ground."""
+    return np.where(dbz < least, 0.0, (10.0 ** (np.clip(dbz, -30, 60) / 10.0) / 200.0) ** (1.0 / 1.6)).astype(np.float32)
 
 
 def believed(seen: np.ndarray) -> np.ndarray:
@@ -139,6 +140,87 @@ def shades() -> dict[int, float]:
     return {k: sum(v) / len(v) for k, v in out.items() if k & 0xFF}
 
 
+OPERA = "https://s3.r1.cloud.eumetsat.int/openradar-24h"
+OPERA_LEAST = 7.0
+
+
+def opera(clock: int) -> tuple[int, np.ndarray, np.ndarray, slice, slice]:
+    """Europe: the composite of EUMETNET OPERA (CC BY 4.0), the most of every column, every kilometre and five minutes, out after some twelve.
+    Against 385 airports over a day (31 December 2026, 1830 pairs, 400 of them wet): from 7 dBZ on it finds 63 in 100 of the rain and 61 in 100 of what it says is true; from 12 on
+    some 52 and 64, from 0 on 70 and 55. Its mark of quality does not tell rain from clutter."""
+    import h5py
+    import pyproj
+    for back in range(1, 9):
+        t = datetime.fromtimestamp(clock // 300 * 300 - back * 300, timezone.utc)
+        url = f"{OPERA}/{t:%Y/%m/%d}/OPERA/COMP/OPERA%40{t:%Y%m%dT%H%M}%400%40DBZH.h5"
+        if feed.http_head_ok(url):
+            break
+    else:
+        raise RuntimeError("no picture")
+    with h5py.File(io.BytesIO(feed.http_get_bytes(url, timeout=60)), "r") as f:
+        data, what, where = f["dataset1/data1/data"][()], f["dataset1/data1/what"].attrs, f["where"].attrs
+        gone, dry = data == float(what["nodata"]), data == float(what["undetect"])
+        z = np.where(gone | dry, 0.0, 10.0 ** ((data * float(what["gain"]) + float(what["offset"])).clip(-30, 70) / 10.0)).astype(np.float32)
+        p = pyproj.Proj(where["projdef"].decode() if isinstance(where["projdef"], bytes) else where["projdef"])
+        x0, y0 = p(float(where["UL_lon"]), float(where["UL_lat"]))
+        step = float(where["xscale"])
+    # The mean of nine, for a cell of ours is some five kilometres wide, and only where five of them have any: what stands alone is mostly a mast or a wind farm
+    around = lambda a: sum(a[1 + j:a.shape[0] - 1 + j, 1 + i:a.shape[1] - 1 + i] for j in (-1, 0, 1) for i in (-1, 0, 1))
+    z = np.where(around(np.pad(z > 3.0, 1).astype(np.uint8)) >= 5, around(np.pad(z, 1)) / 9.0, 0.0)
+    r, c = slice(int((NORTH - 72.0) / STEP), int((NORTH - 31.0) / STEP)), slice(int((180.0 - 35.0) / STEP), int((180.0 + 50.0) / STEP))
+    lon, lat = np.meshgrid(LON[c], LAT[r])
+    x, y = p(lon, lat)
+    i, j = np.floor((x - x0) / step).astype(int), np.floor((y0 - y) / step).astype(int)
+    ok = (i >= 0) & (i < z.shape[1]) & (j >= 0) & (j < z.shape[0])
+    i, j = np.where(ok, i, 0), np.where(ok, j, 0)
+    return int(t.timestamp()), rate(10.0 * np.log10(np.maximum(z[j, i], 1e-3)), OPERA_LEAST), ok & ~gone[j, i], r, c
+
+
+JMA = "https://www.jma.go.jp/bosai/jmatile/data/nowc"
+# The middle of what its colours stand for, mm an hour
+JMA_SHADES = {(242, 242, 255): 0.4, (160, 210, 255): 2.5, (33, 140, 255): 7.0, (0, 65, 255): 14.0, (250, 245, 0): 24.0, (255, 153, 0): 38.0, (255, 40, 0): 62.0, (180, 0, 104): 90.0}
+# Its radars, north first: what none of them sees within JMA_REACH is not said by the pictures themselves
+JMA_RADARS = ((43.14, 141.01), (42.96, 144.52), (41.93, 140.78), (39.72, 140.10), (38.26, 140.90), (37.72, 138.82), (35.86, 139.96), (36.10, 138.20), (34.74, 138.13), (36.24, 136.14),
+              (35.17, 136.97), (34.62, 135.66), (35.54, 133.10), (34.27, 132.59), (33.25, 134.18), (33.44, 130.36), (30.64, 130.98), (28.39, 129.55), (26.15, 127.77), (24.43, 124.18))
+JMA_REACH = 300.0
+
+
+def jma(clock: int) -> tuple[int, np.ndarray, np.ndarray, slice, slice]:
+    """Japan: the map of rain of the Japan Meteorological Agency (Public Data License 1.0, compatible with CC BY 4.0), every five minutes. It is made for their web page and no
+    interface that is promised to stay: where it changes, the model takes its place."""
+    times = [x for x in json.loads(feed.http_get_bytes(f"{JMA}/targetTimes_N1.json", timeout=15)) if x["basetime"] == x["validtime"]]
+    at = lambda x: int(datetime.strptime(x["validtime"], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc).timestamp())
+    last = max((x for x in times if at(x) <= clock), key=at)
+    r, c = slice(int((NORTH - 48.0) / STEP), int((NORTH - 21.0) / STEP)), slice(int((180.0 + 120.0) / STEP), int((180.0 + 149.0) / STEP))
+    lon, lat = np.meshgrid(LON[c], LAT[r])
+    seen = np.zeros(lon.shape, bool)
+    for a, o in JMA_RADARS:
+        seen |= np.hypot((lat - a) * 111.2, (lon - o) * 111.2 * np.cos(np.radians((lat + a) / 2))) < JMA_REACH
+    zoom, size = 6, 256
+    x = (lon + 180.0) / 360.0 * (size << zoom)
+    y = (1.0 - np.log(np.tan(np.pi / 4 + np.radians(lat) / 2)) / np.pi) / 2.0 * (size << zoom)
+    i, j = x.astype(int), y.astype(int)
+    wanted = sorted({(int(a), int(b)) for a, b in zip((i[seen] // size).tolist(), (j[seen] // size).tolist())})
+    get = lambda t: np.asarray(Image.open(io.BytesIO(feed.http_get_bytes(f"{JMA}/{last['basetime']}/none/{last['validtime']}/surf/hrpns/{zoom}/{t[0]}/{t[1]}.png", timeout=20))).convert("RGBA"))
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        tiles = dict(zip(wanted, pool.map(get, wanted)))
+    mm = np.zeros(lon.shape, np.float32)
+    odd = 0
+    for (a, b), t in tiles.items():
+        rain = np.zeros((size, size), np.float32)
+        left = t[..., 3] > 0
+        for (red, green, blue), v in JMA_SHADES.items():
+            hit = left & (t[..., 0] == red) & (t[..., 1] == green) & (t[..., 2] == blue)
+            rain[hit] = v
+            left &= ~hit
+        odd += int(left.sum())
+        here = (i // size == a) & (j // size == b)
+        mm[here] = rain[j[here] % size, i[here] % size]
+    if odd > 0.01 * len(tiles) * size * size:
+        raise RuntimeError("Japan's colours have changed")
+    return at(last), np.where(seen, mm, 0.0).astype(np.float32), seen, r, c
+
+
 def rainviewer(meta: dict, last: dict, zoom: int = 4) -> tuple[int, np.ndarray, np.ndarray]:
     base, n = f"{meta['host']}{last['path']}/512", 1 << zoom
     get = lambda url: np.asarray(Image.open(io.BytesIO(feed.http_get_bytes(url, timeout=20))).convert("RGBA"))
@@ -177,7 +259,8 @@ def rainviewer(meta: dict, last: dict, zoom: int = 4) -> tuple[int, np.ndarray, 
 def pictures(clock: int, meta: dict | None, frame: dict | None, out: Path, packer: str) -> dict[str, dict]:
     """The one or two pictures of a time, packed: kind -> what the list says of it. `frame` is RainViewer's of that time."""
     parts, times, who = [], [], []
-    for name, get in (("MRMS", lambda: mrms(datetime.fromtimestamp(clock, timezone.utc))), ("DWD", lambda: dwd(clock))):
+    # Germany's own after Europe's, which it goes over
+    for name, get in (("MRMS", lambda: mrms(datetime.fromtimestamp(clock, timezone.utc))), ("OPERA", lambda: opera(clock)), ("JMA", lambda: jma(clock)), ("DWD", lambda: dwd(clock))):
         try:
             p = get()
             if clock - p[0] > OLD:
@@ -198,18 +281,22 @@ def pictures(clock: int, meta: dict | None, frame: dict | None, out: Path, packe
     for kind, base in (("open", None), ("all", beneath)):
         if kind == "all" and base is None or not parts and base is None:
             continue
+        # Apps before 1.0.41 may still ask for the one with RainViewer. It stays as it was, and goes when they have gone
+        used = [(n, p) for n, p in zip(who, parts) if kind == "open" or n not in ("OPERA", "JMA")]
+        if not used and base is None:
+            continue
         mm = base[1].copy() if base else np.zeros((NY, NX), np.float32)
         seen = base[2].copy() if base else np.zeros((NY, NX), bool)
-        for _, m, s, r, c in parts:
+        for _, (_, m, s, r, c) in used:
             mm[r, c] = np.where(s, m, mm[r, c]); seen[r, c] |= s
         b = byte(mm, seen, believed(seen))
-        at = max(times + ([base[0]] if base else []))
+        at = max([p[0] for _, p in used] + ([base[0]] if base else []))
         raw, name = out / f"{kind}.raw", f"planet/1/radar-{kind}-{at}.syn"
         raw.write_bytes(b.tobytes())
         subprocess.run([packer, "plane", str(raw), str(out / name), str(NX), str(NY), str(at)], check=True)
         size = (out / name).stat().st_size
         print(f"{name}: {size // 1000} KB, seen {seen.mean():.1%}, rain on {(b > WET).mean():.2%}")
-        made[kind] = {"file": name, "at": at, "bytes": size, "from": who + (["RainViewer"] if base else [])}
+        made[kind] = {"file": name, "at": at, "bytes": size, "from": [n for n, _ in used] + (["RainViewer"] if base else [])}
     return made
 
 
