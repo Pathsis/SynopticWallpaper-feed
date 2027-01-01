@@ -1,0 +1,21 @@
+# Lays out the weather for the landing page every five minutes (web-weather.js). It has no address and no secret; what it lays out is read from the bucket `synoptic-web` at weather.pathos.page.
+# Deploy with Wrangler login or CLOUDFLARE_ACCOUNT_ID; do not commit account IDs.
+name = "synoptic-web-weather"
+main = "web-weather.js"
+compatibility_date = "2026-12-20"
+workers_dev = false
+preview_urls = false
+
+[triggers]
+crons = ["2-59/5 * * * *"]
+
+[[r2_buckets]]
+binding = "FEED"
+bucket_name = "synopticwallaper-feed"
+
+[[r2_buckets]]
+binding = "WEB"
+bucket_name = "synoptic-web"
+
+[observability]
+enabled = true

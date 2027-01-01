@@ -48,3 +48,24 @@ jobs:
             aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/octet-stream "out/$f" "s3://$R2_BUCKET/$f"
           done < out/new.txt
           aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/json out/planet/manifest.json "s3://$R2_BUCKET/planet/manifest.json"
+      # The day before now once more, a third as large, for the landing page (feed-pipeline/web-weather.js). Nothing of the app waits for it or fails with it
+      - name: The same, lighter, for the landing page
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          LIGHTER_SHA256: 7cc3a1563a4116824e4b49878eb5ac70edc5a5dc36a09a45cb5c3865c825dc7b
+        run: |
+          s3() { aws s3 "$1" --endpoint-url "$R2_ENDPOINT" "${@:2}"; }
+          s3 cp --only-show-errors "s3://$R2_BUCKET/tools/planet-pack-light" lighter
+          echo "$LIGHTER_SHA256  lighter" | sha256sum -c -
+          chmod +x lighter
+          s3 ls "s3://$R2_BUCKET/planet/web/" | awk '{print $4}' > there.txt || true
+          python3 -c "
+          import json, re, time
+          now = time.time()
+          for f in json.load(open('out/planet/manifest.json'))['frames']:
+              if now - 30 * 3600 < f['valid'] < now + 1800 and re.fullmatch(r'planet/1/\d{10}-[eg]\d{10}\.syn', f['file']): print(f['file'].split('/')[-1])
+          " | grep -vxFf there.txt | while read -r f; do
+            [ -f "out/planet/1/$f" ] && in="out/planet/1/$f" || { s3 cp --only-show-errors "s3://$R2_BUCKET/planet/1/$f" in.syn && in=in.syn; }
+            ./lighter light "$in" small.syn && s3 cp --only-show-errors --content-type application/octet-stream small.syn "s3://$R2_BUCKET/planet/web/$f"
+          done
