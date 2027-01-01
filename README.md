@@ -84,8 +84,8 @@ wrangler r2 bucket domain remove synopticwallaper-feed --domain feed.pathos.page
 
 Workflows:
 
-- `.github/workflows/feed-models.yml` — `gfs,ecmwf,ecmwfmodel,hrrr,typhoons` (full run at `:00`,
-  fast `hrrr,typhoons` at `:15/:30/:45`); all seven regions; dispatched by Worker
+- `.github/workflows/feed-models.yml` — `gfs,ecmwf,ecmwfmodel,hrrr` (full run at `:00`,
+  fast `hrrr` at `:15/:30/:45`); all seven regions; dispatched by Worker
   `synoptic-feed-cron` (no native GitHub schedule).
 - `.github/workflows/feed-radar.yml` — `radar,radarus,radareu`; all seven regions; dispatched every
   5 min by Worker `synoptic-feed-cron` (no native GitHub schedule).
@@ -96,7 +96,7 @@ Actions tab. Use `force=true` to repack even when the upstream version is unchan
 ```sh
 curl -X POST -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
   https://api.github.com/repos/Pathsis/SynopticWallpaper-feed/actions/workflows/feed-models.yml/dispatches \
-  -d '{"ref":"main","inputs":{"layers":"gfs,ecmwf,ecmwfmodel,hrrr,typhoons","regions":"east-asia,north-america,europe,oceania,southeast-asia,mediterranean,central-asia","force":false}}'
+  -d '{"ref":"main","inputs":{"layers":"gfs,ecmwf,ecmwfmodel,hrrr","regions":"east-asia,north-america,europe,oceania,southeast-asia,mediterranean,central-asia","force":false}}'
 ```
 
 Each workflow uses its own GitHub concurrency group (`synoptic-feed-${{ github.workflow }}`,
@@ -122,7 +122,6 @@ curl -sS -H "Authorization: Bearer $FEED_API_TOKEN" https://api.synoptic.pathos.
 | `radarEu` | DWD RADOLAN WN central-Europe composite | ~5 min | `radar/europe-dwd/<unix-time>.png` (RGBA PNG, north-first) |
 | `fronts` | NOAA GFS 0.5°, 850 hPa heat, moisture and wind, 6 h rain | with each GFS cycle, `east-asia` only, 1 May to 20 July | stationary fronts as lines inside the region manifest itself, no files; found by `feed-pipeline/stationary_fronts.py`, the workflow adds the layer whenever `gfs` is asked for |
 | `cooling` | NOAA GFS 0.5°, 2 m temperature | with each GFS cycle, all regions | lines of 8, 10 and 12 degrees of fall within the next 24 h (colder side to the left) and the greatest falls, inside the region manifest itself, no files; `feed-pipeline/cooling.py`, the workflow adds the layer whenever `gfs` is asked for |
-| `typhoons` | CMA typhoon service (`typhoon.nmc.cn`) | 30 min when active, 3 h otherwise | `typhoons/<YYYYMMDD>/<hash>.json` (republished once per UTC day even when unchanged so the 3-day R2 lifecycle rule never expires the active manifest target) |
 
 Nothing is re-uploaded when the upstream cycle has not changed: each run compares with the
 existing manifest loaded from R2 and skips layers whose version is unchanged.
@@ -190,14 +189,14 @@ The packer code lives in [`feed-pipeline/`](feed-pipeline/README.md).
   only, `workers_dev = false` so it has no public URL). Cron trigger `*/5 * * * *` UTC:
   - every 5 min: `feed-radar.yml`
   - every 15 min (`minute % 15 == 0`): `feed-models.yml`; at `:00` one combined run includes
-    `gfs,ecmwf,ecmwfmodel,hrrr,typhoons`, at `:15/:30/:45` only fast `hrrr,typhoons`
+    `gfs,ecmwf,ecmwfmodel,hrrr`, at `:15/:30/:45` only fast `hrrr`
   Native GitHub `schedule` triggers were removed from both workflows to avoid duplicate dispatches.
   Each workflow has its own concurrency group (`synoptic-feed-${{ github.workflow }}`), so radar and
   model runs can overlap safely via R2 conditional manifest merges while repeat runs of the same
   workflow serialize. The radar pack step has a 7-minute hard timeout (job 10 min) and
   `pack_feed.py` stops RainViewer tile stitching after a 240 s budget, keeping existing frames so
   a slow/rate-limited tile CDN cannot turn the run red; logs run unbuffered. The models pack step
-  has a 10-minute hard timeout (job 15 min); fast `gfs,fronts,hrrr,typhoons` run first and upload
+  has a 10-minute hard timeout (job 15 min); fast `gfs,fronts,hrrr` run first and upload
   immediately per region/group, then radar, then ECMWF (cached probes, bounded retries max 2
   attempts / 20 s per request) so an upstream 503 storm cannot discard already-packed layers or
   block radar for many minutes. The Worker secret binding `GITHUB_TOKEN` should be a fine-grained
@@ -221,7 +220,7 @@ The packer code lives in [`feed-pipeline/`](feed-pipeline/README.md).
   layers; GFS/ECMWF paths stay replay-compatible and use 1-hour revalidated caching instead of
   7-day immutable; GFS records `pm25Available` so a failed GEFS PM2.5 fetch can be repaired without
   waiting for the next cycle; radar skip requires every window frame, not only the latest; partial
-  HRRR frame sets are rejected; missing NMC `typhoonList` keeps the existing layer; all feed HTTP
+  HRRR frame sets are rejected; all feed HTTP
   downloads enforce a total wall-clock deadline (slow trickle bodies cannot hold a step until its
   hard timeout); feed tests install `libeccodes0` and Node 22. Feed hardening: `pack_typhoons_layer`
   caches one NMC fetch per process, RainViewer thread sessions are closed, and `clip_west` keeps

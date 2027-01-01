@@ -3,7 +3,7 @@
 SynopticWallpaper Unified Feed Packager (GitHub Actions + R2/S3/Static CDN Prototype)
 
 Probes upstream weather sources (NOAA GFS 0.25° + GEFS PM2.5, ECMWF 0.1° 2m temp,
-RainViewer Doppler radar, CMA active typhoons), skips any layer whose upstream data
+RainViewer Doppler radar), skips any layer whose upstream data
 has not changed since the last published manifest, and emits byte-compatible assets
 for the SynopticWallpaper Android client alongside a unified `manifest.json`.
 """
@@ -246,8 +246,6 @@ RAINVIEWER_META = "https://api.rainviewer.com/public/weather-maps.json"
 # their previously published frames and the next scheduled run retries the new timestamp.
 RADAR_STITCH_BUDGET_SECONDS = 240
 _RADAR_STITCH_DEADLINE: float | None = None
-NMC_TYPHOON_LIST = "https://typhoon.nmc.cn/weatherservice/typhoon/jsons/list_default"
-NMC_TYPHOON_VIEW = "https://typhoon.nmc.cn/weatherservice/typhoon/jsons/view_"
 
 ECM1_MAGIC = 0x45434D31  # "ECM1"
 ECM1_VERSION = 1
@@ -2329,184 +2327,6 @@ def pack_radar_layer(
     }
     return layer_obj, written_files, True
 
-
-# Layer 4: CMA Active Typhoon Tracks
-# ---------------------------------------------------------------------------
-
-def unwrap_jsonp(raw: str) -> dict[str, Any]:
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start < 0 or end <= start:
-        raise ValueError("Invalid NMC JSONP payload")
-    return json.loads(raw[start : end + 1])
-
-
-def parse_nmc_view(raw_text: str) -> dict[str, Any] | None:
-    obj = unwrap_jsonp(raw_text)
-    ty = obj.get("typhoon")
-    if not isinstance(ty, list) or len(ty) < 9:
-        return None
-    pts_arr = ty[8] or []
-    if not pts_arr:
-        return None
-
-    past = []
-    last_rad7 = 200
-    last_rad10 = 70
-    last_forecast = []
-
-    for pt in pts_arr:
-        if not isinstance(pt, list) or len(pt) < 8:
-            continue
-        try:
-            lon = float(pt[4])
-            lat = float(pt[5])
-        except (TypeError, ValueError):
-            continue
-        intensity = str(pt[3] or "TS")
-        pressure = int(pt[6] or 995)
-        wind = int(pt[7] or 20)
-        past.append({"lon": lon, "lat": lat, "p": pressure, "w": wind, "i": intensity, "h": 0})
-
-        if len(pt) > 10 and isinstance(pt[10], list):
-            for ring in pt[10]:
-                if isinstance(ring, list) and len(ring) >= 5:
-                    tag = str(ring[0] or "")
-                    avg_km = sum(int(ring[k] or 0) for k in range(1, 5)) // 4
-                    if avg_km > 0:
-                        if tag.startswith("30"):
-                            last_rad7 = avg_km
-                        elif tag.startswith("50"):
-                            last_rad10 = avg_km
-
-        if len(pt) > 11 and isinstance(pt[11], dict):
-            babj = pt[11].get("BABJ")
-            if not babj and pt[11]:
-                babj = next(iter(pt[11].values()))
-            if isinstance(babj, list) and babj:
-                fc_list = []
-                for fp in babj:
-                    if not isinstance(fp, list) or len(fp) < 8:
-                        continue
-                    try:
-                        lead_h = int(fp[0])
-                        flon = float(fp[2])
-                        flat = float(fp[3])
-                    except (TypeError, ValueError):
-                        continue
-                    if lead_h <= 0:
-                        continue
-                    fc_list.append({
-                        "lon": flon,
-                        "lat": flat,
-                        "p": int(fp[4] or pressure),
-                        "w": int(fp[5] or wind),
-                        "i": str(fp[7] or intensity),
-                        "h": lead_h,
-                    })
-                if fc_list:
-                    last_forecast = sorted(fc_list, key=lambda x: x["h"])
-
-    if not past:
-        return None
-    latest = past[-1]
-    return {
-        "id": str(ty[0] or ""),
-        "enName": str(ty[1] or "").strip(),
-        "cnName": str(ty[2] or "").strip(),
-        "code": str(ty[3] or "").strip(),
-        "isActive": True,
-        "currentLon": latest["lon"],
-        "currentLat": latest["lat"],
-        "pressureHpa": latest["p"],
-        "windMs": latest["w"],
-        "intensity": latest["i"],
-        "windRadius7Km": last_rad7,
-        "windRadius10Km": last_rad10,
-        "isSyntheticGfs": False,
-        "pastPoints": past,
-        "forecastPoints": last_forecast,
-    }
-
-
-_TYPHOON_FETCH_CACHE: tuple[float, list[dict[str, Any]], bytes, str] | None = None
-_TYPHOON_FETCH_CACHE_TTL_SECONDS = 120
-
-
-def pack_typhoons_layer(
-    now: datetime,
-    existing_layer: dict[str, Any] | None,
-    out_dir: Path,
-    force: bool,
-    region: str = DEFAULT_REGION,
-) -> tuple[dict[str, Any] | None, list[Path], bool]:
-    global _TYPHOON_FETCH_CACHE
-    if region not in (DEFAULT_REGION, "southeast-asia"):
-        return existing_layer, [], False
-    cached = _TYPHOON_FETCH_CACHE
-    if cached is not None and time.monotonic() - cached[0] < _TYPHOON_FETCH_CACHE_TTL_SECONDS:
-        tracks, payload, digest = cached[1], cached[2], cached[3]
-    else:
-        list_raw = http_get_bytes(NMC_TYPHOON_LIST, timeout=12).decode("utf-8", errors="replace")
-        list_obj = unwrap_jsonp(list_raw)
-        if "typhoonList" not in list_obj or not isinstance(list_obj.get("typhoonList"), list):
-            print("[typhoons] NMC list response has no typhoonList; keeping existing layer")
-            return existing_layer, [], False
-        ty_list = list_obj["typhoonList"]
-        active_ids = [
-            str(item[0]).strip()
-            for item in ty_list
-            if isinstance(item, list) and len(item) > 7 and str(item[7]).lower() == "start" and str(item[0]).strip()
-        ][:4]
-
-        tracks = []
-        failed_tracks = 0
-        for tid in active_ids:
-            try:
-                view_raw = http_get_bytes(f"{NMC_TYPHOON_VIEW}{tid}", timeout=12).decode("utf-8", errors="replace")
-                parsed = parse_nmc_view(view_raw)
-                if parsed:
-                    tracks.append(parsed)
-                else:
-                    failed_tracks += 1
-            except Exception as exc:
-                failed_tracks += 1
-                print(f"[typhoons] Failed fetching track {tid}: {exc}")
-        if active_ids and failed_tracks > 0:
-            print(f"[typhoons] Incomplete active track fetch ({failed_tracks} failed); keeping existing layer")
-            return existing_layer, [], False
-
-        payload = json.dumps(tracks, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        digest = hashlib.sha256(payload).hexdigest()[:12]
-        _TYPHOON_FETCH_CACHE = (time.monotonic(), tracks, payload, digest)
-
-    # The R2 lifecycle rule deletes every object older than 3 days. Content-addressed paths kept
-    # the same key for an unchanged (often empty) typhoon payload, so the packer skipped uploads
-    # until the object silently expired and manifests pointed at a 404. Put the UTC date in the
-    # path so unchanged data is still republished once per day at a fresh immutable URL, while
-    # repeated runs during the same day remain upload-free.
-    day = now.strftime("%Y%m%d")
-    rel_path = f"typhoons/{day}/{digest}.json"
-    existing_file = _relative_asset_path(str(existing_layer.get("file") or "")) if existing_layer else ""
-    if not force and existing_layer and existing_layer.get("version") == digest and existing_file == rel_path:
-        print(f"[typhoons] Unchanged (active={len(tracks)}, hash={digest}, day={day}); skipping upload")
-        return existing_layer, [], False
-
-    dst = out_dir / rel_path
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.write_bytes(payload)
-    next_expected = now + timedelta(minutes=30 if tracks else 180)
-    layer_obj = {
-        "version": digest,
-        "activeCount": len(tracks),
-        "publishedAt": iso_utc(now),
-        "nextExpectedAt": iso_utc(next_expected),
-        "file": rel_path,
-    }
-    print(f"[typhoons] Packed {rel_path} (active={len(tracks)})")
-    return layer_obj, [dst], True
-
-
 # ---------------------------------------------------------------------------
 # Upload to S3 / Cloudflare R2
 # ---------------------------------------------------------------------------
@@ -2707,8 +2527,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="SynopticWallpaper unified feed packager")
     parser.add_argument(
         "--layers",
-        default="gfs,fronts,ecmwf,ecmwfmodel,hrrr,radar,radarus,radareu,typhoons",
-        help="Comma-separated layers to check/pack: gfs,fronts,ecmwf,ecmwfmodel,hrrr,radar,radarus,radareu,typhoons",
+        default="gfs,fronts,ecmwf,ecmwfmodel,hrrr,radar,radarus,radareu",
+        help="Comma-separated layers to check/pack: gfs,fronts,ecmwf,ecmwfmodel,hrrr,radar,radarus,radareu",
     )
     parser.add_argument(
         "--regions",
@@ -2740,6 +2560,7 @@ def main() -> int:
     root_manifest = copy.deepcopy(loaded_root) if loaded_root is not None else {"schemaVersion": 1, "layers": {}}
     if isinstance(root_manifest.get("layers"), dict):
         root_manifest["layers"].pop("radarSg", None)
+        root_manifest["layers"].pop("typhoons", None)
     previous_manifest = copy.deepcopy(root_manifest)
     root_regions = copy.deepcopy(root_manifest.get("regions")) if isinstance(root_manifest.get("regions"), dict) else {}
     changed_files: list[Path] = []
@@ -2758,13 +2579,12 @@ def main() -> int:
         "radar": ("radar", pack_radar_layer),
         "radarus": ("radarUs", pack_radar_mrms_layer),
         "radareu": ("radarEu", pack_radar_dwd_layer),
-        "typhoons": ("typhoons", pack_typhoons_layer),
     }
     # Fast layers run and upload first; ECMWF (the most outage-prone upstream) runs last.
     # Every (group, region) batch is uploaded immediately, so an ECMWF 503/timeout cannot
-    # discard or delay already-packed GFS/fronts/HRRR/typhoons.
+    # discard or delay already-packed GFS/fronts/HRRR.
     layer_groups = (
-        ("fast", ("gfs", "fronts", "cooling", "hrrr", "typhoons")),
+        ("fast", ("gfs", "fronts", "cooling", "hrrr")),
         ("radar", ("radar", "radarus", "radareu")),
         ("ecmwf", ("ecmwf", "ecmwfmodel")),
     )

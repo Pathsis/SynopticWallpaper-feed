@@ -11,7 +11,7 @@
 > - R2 API Token 名称：`synopticwallaper-feed-upload`（Account API Token，权限仅 `对象读和写` + 绑定该 bucket）
 > - 密钥只保存在 `Pathsis/SynopticWallpaper-feed` 的 GitHub Actions Secrets：`FEED_PUBLIC_BASE_URL`、`R2_ENDPOINT`、`R2_BUCKET`、`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`；**不要把密钥写进仓库**
 > - 当前生产模式：`R2_BUCKET` 存在 → 两个 workflow 不上传 `feed-data` 分支，直接上传 R2；manifest/资产用相对路径，客户端以 `https://api.synoptic.pathos.page/v1` 或 `/v2` 为根解析；`FeedConfig` 已去掉公共回退
-> - 区域：`east-asia`、`north-america`、`europe`、`oceania`、`southeast-asia`、`mediterranean`、`central-asia`；图层：`gfs`、`fronts`、`ecmwfTemp`、`ecmwfModel`、`hrrr`、`radar`、`radarUs`、`radarEu`、`typhoons`
+> - 区域：`east-asia`、`north-america`、`europe`、`oceania`、`southeast-asia`、`mediterranean`、`central-asia`；图层：`gfs`、`fronts`、`ecmwfTemp`、`ecmwfModel`、`hrrr`、`radar`、`radarUs`、`radarEu`
 > - 方向不变量：所有 3-panel 模型 PNG 与雷达 PNG 都是北在上（row 0 = 北）；HRRR/DWD 采样后需 `[::-1, :]` 翻转；大洋洲西槽位南界 `-55.776573`
 > - 2026-12-24 已实测：未带 token 请求 API 返回 401；带 token 的 `/v1`、`/v2` manifest 与资产返回 200（V2 屏蔽 RainViewer 雷达）；App 1.12.109+ 仅走 API 网关
 > - 授权服务（直接分发版使用）：同一 `synoptic-api` Worker 提供 `/auth/health`、`/auth/guest`、`/auth/activate`、`/auth/refresh` 与 `/afdian/health`、`/afdian/webhook`（源码 `auth-service.js`、`afdian-service.js`）；D1 数据库 `synoptic-auth` 绑定 `AUTH_DB`（表结构 `auth-schema.sql`，升级见 `auth-migrations/`）；激活码只存 SHA-256 哈希，邮箱只存 HMAC 哈希，一码一邮箱绑定设备并支持 24h 冷却自动换绑；签发 30 分钟 HS256 access JWT（`AUTH_JWT_SECRET`）与 180 天可轮换 refresh token。爱发电订单通过签名 Webhook 自动派生一单一码并私信发码，Cron `*/10 * * * *` 对账补发；未配置 `AFDIAN_USER_ID`/`AFDIAN_TOKEN` 时自动 no-op。激活码生成脚本 `auth-codes.py` 支持 `--email` 预绑定；旧共享 `FEED_API_TOKEN` 仍保留兼容 Play/旧测试包。
@@ -108,7 +108,6 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
 | `hrrr` | NOAA HRRR 3 km CONUS 全要素 | 每小时 | `hrrr/<run>/f{000..002}.png`，采样南→北后翻转输出北在上 |
 | `fronts` | NOAA GFS 0.5°，850 hPa 温湿风 + 6 小时降水 | 随 GFS 周期，仅 `east-asia`、5 月 1 日至 7 月 20 日 | 对比 GFS 周期；静止锋折线直接写在区域清单里，没有单独文件；出季后清空一次。识别方法与验证见 `stationary_fronts.py` |
 | `cooling` | NOAA GFS 0.5°，2 m 气温 | 随 GFS 周期，所有区域 | 对比 GFS 周期；未来 24 小时同一时刻降温 8/10/12 °C 的等值线（更冷一侧在左）与最大降温点，直接写在区域清单里，没有单独文件；算法见 `cooling.py` |
-| `typhoons` | 中央气象台台风网 | 每 1–3 小时（有台风时 30 分钟） | 对比 JSON 内容哈希；路径为 `typhoons/<YYYYMMDD>/<hash>.json`，同一天内容不变不上传，跨 UTC 日自动重传到新路径，避免被 R2 3 天生命周期删除 |
 
 ## 客户端如何配合（UnifiedFeedClient）
 
@@ -128,14 +127,14 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
   only, `workers_dev = false` so it has no public URL). Cron trigger `*/5 * * * *` UTC:
   - every 5 min: `feed-radar.yml`
   - every 15 min (`minute % 15 == 0`): `feed-models.yml`; at `:00` one combined run includes
-    `gfs,ecmwf,ecmwfmodel,hrrr,typhoons`, at `:15/:30/:45` only fast `hrrr,typhoons`
+    `gfs,ecmwf,ecmwfmodel,hrrr`, at `:15/:30/:45` only fast `hrrr`
   Native GitHub `schedule` triggers were removed from both workflows to avoid duplicate dispatches.
   Each workflow uses its own concurrency group (`synoptic-feed-${{ github.workflow }}`); radar and
   model runs can overlap and merge layer updates via R2 conditional `If-Match`, while repeat runs
   of the same workflow serialize. The radar pack step has a 7-minute hard timeout (job 10 min) and
   `pack_feed.py` stops RainViewer tile stitching after a 240 s budget, keeping existing frames so
   a slow/rate-limited tile CDN cannot turn the run red; logs run unbuffered. The models pack step
-  has a 10-minute hard timeout (job 15 min); fast layers (`gfs,fronts,hrrr,typhoons`) run first and
+  has a 10-minute hard timeout (job 15 min); fast layers (`gfs,fronts,hrrr`) run first and
   upload immediately per region/group, followed by radar, then ECMWF (cached probes, bounded
   retries max 2 attempts / 20 s per request) so an upstream 503 storm cannot discard already-packed
   layers or block radar for many minutes. `gfs/`/`ecmwf/` currently use stable replay-compatible
@@ -176,7 +175,7 @@ airports' reports. Dispatched by `synoptic-feed-cron` five minutes past every qu
 published table); if more than 1 % of the pixels are of other colours its picture is left out. To take RainViewer out, drop the "all" picture.
 `planet/manifest.json` also names the fine dust (`dust`, NOAA GEFS-Aerosols, a byte a quarter degree).
 
-The same job writes `planet/typhoons.json` every half an hour (`planet_typhoons.py`): the storms under way from the National Meteorological Center of China, asked for once for all users; the apps never ask there themselves (since 1.0.22).
+The same job writes `planet/typhoons.json` every half an hour (`planet_typhoons.py`): the storms under way from the public telegrams of the Japan Meteorological Agency (気象庁防災情報XML; trade allowed, its name given, forecasts unaltered), asked for once for all users; the apps never ask there themselves. A telegram has one place only, so the track is put together from those of the last days and the list of before. Until 2027-01-01 they came from the National Meteorological Center of China, whose site forbids use without its leave: nothing of it may come back.
 
 The same job writes `planet/lines.json` once for every run of the GFS (`planet_lines.py`): lines of cooling for the whole Earth and, 1 May to 20 July, the stationary front of East Asia.
 

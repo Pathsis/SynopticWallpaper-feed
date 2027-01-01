@@ -7,7 +7,7 @@ on:
     inputs:
       layers:
         description: "Layers to check/pack (comma-separated)"
-        default: "gfs,fronts,cooling,ecmwf,ecmwfmodel,hrrr,typhoons"
+        default: "gfs,fronts,cooling,ecmwf,ecmwfmodel,hrrr"
         required: true
       regions:
         description: "Region shards to check/pack (comma-separated)"
@@ -78,7 +78,7 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
-          LAYERS="${INPUT_LAYERS:-gfs,fronts,cooling,ecmwf,ecmwfmodel,hrrr,typhoons}"
+          LAYERS="${INPUT_LAYERS:-gfs,fronts,cooling,ecmwf,ecmwfmodel,hrrr}"
           REGIONS="${INPUT_REGIONS:-east-asia,north-america,europe,oceania,southeast-asia,mediterranean,central-asia}"
           case "$LAYERS" in *[!a-zA-Z0-9,_-]*|'') echo "invalid layers input" >&2; exit 1;; esac
           case "$REGIONS" in *[!a-zA-Z0-9,_-]*|'') echo "invalid regions input" >&2; exit 1;; esac
