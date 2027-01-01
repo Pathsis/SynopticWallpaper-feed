@@ -7,6 +7,8 @@ const PAGES = {
   "/": "<!doctype html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>天气星球 · Synoptic Planet</title>\n<style>\n:root { color-scheme: light dark; }\nbody { max-width: 760px; margin: 48px auto; padding: 0 20px; color: #111; background: #fff; font: 16px/1.65 -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", Arial, sans-serif; }\nh1 { font-size: 1.6rem; margin: 0 0 .4rem; }\nh2 { font-size: 1.1rem; margin: 1.7rem 0 .3rem; }\np { margin: .55rem 0; }\na { color: #0645ad; }\nhr { border: 0; border-top: 1px solid #ddd; margin: 2.5rem 0; }\n@media (prefers-color-scheme: dark) { body { color: #e6ecf6; background: #0a0e18; } a { color: #9cc7ff; } hr { border-color: #2a3242; } }\n</style>\n</head>\n<body>\n<p><a href=\"/\">天气星球 · Synoptic Planet</a> · <a href=\"/privacy\">隐私政策 / Privacy Policy</a> · <a href=\"/terms\">用户条款 / Terms of Use</a> · <a href=\"/disclaimer\">免责声明 / Disclaimer</a></p>\n<h1>天气星球 · Synoptic Planet</h1>\n<p>此刻的天气，在整颗地球上：安卓手机和 Mac 的动态壁纸。</p>\n<p lang=\"en\">The weather of this moment, on the whole Earth: a live wallpaper for Android and Mac.</p>\n</body>\n</html>\n"
 };
 
+import { download } from "./site-downloads.js";
+
 function normalizePath(pathname) {
   const trimmed = pathname.replace(/\/+$/, "");
   if (trimmed === "/privacy.html") return "/privacy";
@@ -24,7 +26,7 @@ const SECURITY_HEADERS = {
 };
 
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     if (request.method !== "GET" && request.method !== "HEAD") {
       return new Response("Method Not Allowed", {
         status: 405,
@@ -33,7 +35,8 @@ export default {
     }
     const url = new URL(request.url);
     const key = normalizePath(url.pathname);
-    const page = PAGES[key];
+    if (key.startsWith("/download/")) { const pack = await download(request, env, key); if (pack) return pack; }
+    const page = Object.hasOwn(PAGES, key) ? PAGES[key] : null;
     if (!page) {
       return new Response("Not Found", {
         status: 404,

@@ -12,3 +12,8 @@ routes = [
 # The landing page: files as SynopticPlanet/web/build.sh makes them. What is not among them (/privacy, /terms, /disclaimer) is answered by the worker.
 [assets]
 directory = "../../SynopticPlanet/web/dist"
+
+# The packages that anybody may download (site-downloads.js)
+[[r2_buckets]]
+binding = "DOWNLOADS"
+bucket_name = "synoptic-downloads"

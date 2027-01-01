@@ -53,7 +53,7 @@ def main() -> None:
                                 + "\n<hr>\n" + section("en", "Synoptic Planet", te, key, parts, en, f"Last updated {today:%B} {today.day}, {today.year}"))
     pages["/"] = page("天气星球 · Synoptic Planet", '<h1>天气星球 · Synoptic Planet</h1>\n<p>此刻的天气，在整颗地球上：安卓手机和 Mac 的动态壁纸。</p>\n<p lang="en">The weather of this moment, on the whole Earth: a live wallpaper for Android and Mac.</p>')
     old = (HERE / "legal-worker.js").read_text(encoding="utf-8")
-    code = old[old.index("function normalizePath("):]
+    code = old[old.index("import { download }"):]
     code = code.replace('  if (trimmed === "/terms.html") return "/terms";\n', '  if (trimmed === "/terms.html") return "/terms";\n  if (trimmed === "/disclaimer.html") return "/disclaimer";\n') if "/disclaimer.html" not in code else code
     (HERE / "legal-worker.js").write_text("// The pages of synoptic.page for Synoptic Planet. Written by make-legal.py from the texts of the app: change those.\n\nconst PAGES = "
                                           + json.dumps(pages, ensure_ascii=False, indent=2) + ";\n\n" + code, encoding="utf-8")
