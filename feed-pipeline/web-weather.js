@@ -1,5 +1,5 @@
 // The weather for the landing page: copies, every five minutes, what the page needs out of the private store into a bucket of its own, `synoptic-web`, which anybody may
-// read at https://weather.pathos.page and which holds nothing else. There is no program behind that address and no key in the page: the page cannot ask for anything,
+// read at https://weather.synoptic.page and which holds nothing else. There is no program behind that address and no key in the page: the page cannot ask for anything,
 // it can only read what has been laid out.
 // What may be laid out is named here, and everything else is refused, whatever a manifest says: nothing of `planet/pro/`, no tools, no codes, no picture with RainViewer in it.
 
@@ -57,7 +57,7 @@ export async function layOut(from, to, now = Math.floor(Date.now() / 1000)) {
   const same = was && there.length === was.files?.length && there.every((f) => have.has(f.name));
   // Also when nothing changed, once in a while: the page goes by it whether anybody is still at work
   if (same && now - (was.made ?? 0) < 1500) return { copied };
-  const out = { version: 1, made: now, credits: "https://synoptic.pathos.page/#sources", files: there.map(({ kind, name, valid, at }) => ({ kind, name, ...(valid ? { valid } : {}), ...(at ? { at } : {}) })) };
+  const out = { version: 1, made: now, credits: "https://synoptic.page/#sources", files: there.map(({ kind, name, valid, at }) => ({ kind, name, ...(valid ? { valid } : {}), ...(at ? { at } : {}) })) };
   await to.put("now.json", JSON.stringify(out), { httpMetadata: { contentType: "application/json", cacheControl: "public, max-age=120" } });
   return { copied, made: now };
 }

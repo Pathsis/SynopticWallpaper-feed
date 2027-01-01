@@ -1,1 +1,1 @@
-{ "rules": [{ "allowed": { "origins": ["https://synoptic.pathos.page"], "methods": ["GET", "HEAD"] }, "maxAgeSeconds": 86400 }] }
+{ "rules": [{ "allowed": { "origins": ["https://synoptic.page"], "methods": ["GET", "HEAD"] }, "maxAgeSeconds": 86400 }] }

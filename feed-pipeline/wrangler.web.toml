@@ -1,4 +1,4 @@
-# Lays out the weather for the landing page every five minutes (web-weather.js). It has no address and no secret; what it lays out is read from the bucket `synoptic-web` at weather.pathos.page.
+# Lays out the weather for the landing page every five minutes (web-weather.js). It has no address and no secret; what it lays out is read from the bucket `synoptic-web` at weather.synoptic.page.
 # Deploy with Wrangler login or CLOUDFLARE_ACCOUNT_ID; do not commit account IDs.
 name = "synoptic-web-weather"
 main = "web-weather.js"
