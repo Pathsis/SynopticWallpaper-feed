@@ -1,7 +1,7 @@
 """One radar picture of the whole Earth for the new app: NOAA MRMS (USA), DWD (Germany and around) and, in a second one, RainViewer beneath them.
 
 planet_radar.py OUT PLANET_PACK writes OUT/planet/1/radar-{open,all}-<time>.syn and OUT/planet/radar.json. A cell of 0.05 degrees, from 75 N to 60 S and from 180 W on, is a byte:
-0 no radar sees it, DRY it is seen and dry, and above WET how much falls, on the scale of `wet` in the app's models.rs. The app shows the model's rain where nothing is seen.
+0 no radar sees it, DRY it is seen and dry, less than that (from FAINT on) dry but far from the radars, and above WET how much falls, on the scale of `wet` in the app's models.rs. The app shows the model's rain where nothing is seen.
 The list also names the pictures of the last two hours, for the film ("past", the oldest first; its third argument is the list of last time,
 its fourth how many missing ones to make up for).
 RainViewer is only in "all": it can be taken out again by dropping that one.
@@ -28,6 +28,9 @@ import pack_feed as feed
 STEP, NORTH, SOUTH = 0.05, 75.0, -60.0
 NX, NY = 7200, 2700
 DRY, WET = 40, 60
+FAINT, SURE = 6, 34  # between them the app believes that it is dry by halves
+HALVES = 7
+FAR = 230.0  # km from the edge of what is seen on which a dry cell is believed
 LEVELS = 26  # steps between the least and the most rain; more cannot be told apart
 OLD = 45 * 60
 PAST = 2 * 3600 + 600
@@ -43,10 +46,45 @@ def rate(dbz: np.ndarray) -> np.ndarray:
     return np.where(dbz < 12.0, 0.0, (10.0 ** (np.clip(dbz, -30, 60) / 10.0) / 200.0) ** (1.0 / 1.6)).astype(np.float32)
 
 
-def byte(mm: np.ndarray, seen: np.ndarray) -> np.ndarray:
+def believed(seen: np.ndarray) -> np.ndarray:
+    """What a dry cell is written as: DRY well inside of what the radars see, and less and less towards the edge of it, FAINT, where the app goes by the model (`veil` in
+    soft.wgsl). There the beam is kilometres above the ground and passes over low clouds: on 1 January 2027 the satellite saw snow clouds all over the Sea of Japan, and beyond
+    some hundred kilometres from the coast the radars nothing."""
+    n = 5  # quarter degrees are enough
+    gone = ~seen.reshape(NY // n, n, NX // n, n).all(axis=(1, 3))
+    tall, wide = gone.shape
+    lat = LAT.reshape(-1, n).mean(axis=1)
+    cell = STEP * n * 111.2
+    # So many unseen cells from the left edge on, the row three times side by side, for the Earth is round
+    sums = np.hstack([np.zeros((tall, 1), np.int32), np.cumsum(np.hstack([gone] * 3), axis=1, dtype=np.int32)])
+    steps = int(FAR // cell)
+    near = np.zeros(gone.shape, np.float32)  # in how many of the circles round it there is an unseen one
+    x = np.arange(wide) + wide
+    for r in range(1, steps + 1):
+        hit = np.zeros(gone.shape, bool)
+        for dy in range(-r, r + 1):
+            rows = np.arange(tall) + dy
+            ok = (rows >= 0) & (rows < tall)
+            half = np.minimum((math.sqrt(r * r - dy * dy) / np.cos(np.radians(lat))).astype(int), wide // 2)[ok]
+            row = rows[ok]
+            hit[ok] |= np.take_along_axis(sums[row], x[None, :] + half[:, None] + 1, 1) > np.take_along_axis(sums[row], x[None, :] - half[:, None], 1)
+        near += hit
+    far = 1.0 - near / steps
+    # Without the steps of its cells
+    at = lambda m: (np.arange(m * n) + 0.5) / n - 0.5
+    y, xx = np.clip(at(tall), 0, tall - 1), at(wide)
+    y0, x0 = np.minimum(y.astype(int), tall - 2), np.floor(xx).astype(int)
+    fy, fx = (y - y0).astype(np.float32)[:, None], (xx - x0).astype(np.float32)[None, :]
+    across = lambda a: a[:, x0 % wide] * (1 - fx) + a[:, (x0 + 1) % wide] * fx
+    f = across(far[y0]) * (1 - fy) + across(far[y0 + 1]) * fy
+    # In a few steps, which the card smooths: with all of them the file would be twice as large
+    return np.where(f >= 0.999, DRY, FAINT + np.rint(f * HALVES) * (SURE - FAINT) // HALVES)
+
+
+def byte(mm: np.ndarray, seen: np.ndarray, dry: np.ndarray | int = DRY) -> np.ndarray:
     k = np.log1p(np.clip(mm, 0.0, 50.0) * 10.0) / math.log(501.0)
     k = np.rint(k * LEVELS) / LEVELS
-    return np.where(~seen, 0, np.where(k <= 0.0, DRY, WET + np.rint(k * (255 - WET)))).astype(np.uint8)
+    return np.where(~seen, 0, np.where(k <= 0.0, dry, WET + np.rint(k * (255 - WET)))).astype(np.uint8)
 
 
 def mrms(now: datetime) -> tuple[int, np.ndarray, np.ndarray, slice, slice]:
@@ -164,7 +202,7 @@ def pictures(clock: int, meta: dict | None, frame: dict | None, out: Path, packe
         seen = base[2].copy() if base else np.zeros((NY, NX), bool)
         for _, m, s, r, c in parts:
             mm[r, c] = np.where(s, m, mm[r, c]); seen[r, c] |= s
-        b = byte(mm, seen)
+        b = byte(mm, seen, believed(seen))
         at = max(times + ([base[0]] if base else []))
         raw, name = out / f"{kind}.raw", f"planet/1/radar-{kind}-{at}.syn"
         raw.write_bytes(b.tobytes())
