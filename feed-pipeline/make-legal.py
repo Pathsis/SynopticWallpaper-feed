@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes legal-worker.js, the pages of synoptic.pathos.page, from the very texts the app shows (SynopticPlanet/android/app/src/main/res/values*/legal.xml),
+"""Writes legal-worker.js, the pages of synoptic.page, from the very texts the app shows (SynopticPlanet/android/app/src/main/res/values*/legal.xml),
 so that the two never say different things. After the app's texts have changed: python3 make-legal.py, then wrangler deploy -c wrangler.legal.toml."""
 import datetime
 import html
@@ -55,7 +55,7 @@ def main() -> None:
     old = (HERE / "legal-worker.js").read_text(encoding="utf-8")
     code = old[old.index("function normalizePath("):]
     code = code.replace('  if (trimmed === "/terms.html") return "/terms";\n', '  if (trimmed === "/terms.html") return "/terms";\n  if (trimmed === "/disclaimer.html") return "/disclaimer";\n') if "/disclaimer.html" not in code else code
-    (HERE / "legal-worker.js").write_text("// The pages of synoptic.pathos.page for Synoptic Planet. Written by make-legal.py from the texts of the app: change those.\n\nconst PAGES = "
+    (HERE / "legal-worker.js").write_text("// The pages of synoptic.page for Synoptic Planet. Written by make-legal.py from the texts of the app: change those.\n\nconst PAGES = "
                                           + json.dumps(pages, ensure_ascii=False, indent=2) + ";\n\n" + code, encoding="utf-8")
     print({k: len(v) for k, v in pages.items()})
 

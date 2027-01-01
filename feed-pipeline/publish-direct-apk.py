@@ -24,11 +24,11 @@ APK_KEY = "synopticwallpaper-direct.apk"
 MANIFEST_KEY = "latest.json"
 APK_URL = "https://api.synoptic.pathos.page/download/direct/latest"
 # The new app, Synoptic Planet, beside the former one (download-service.js)
-PLANET = ("planet/synoptic-planet.apk", "planet/latest.json", "https://api.synoptic.pathos.page/download/planet/latest")
+PLANET = ("planet/synoptic-planet.apk", "planet/latest.json", "https://api.synoptic.page/download/planet/latest")
 
 
 # The same for Macs. The version code is that of `update::number`: 1.0.13 is 1000013
-MAC = ("planet/synoptic-planet.dmg", "planet/latest-mac.json", "https://api.synoptic.pathos.page/download/mac/latest")
+MAC = ("planet/synoptic-planet.dmg", "planet/latest-mac.json", "https://api.synoptic.page/download/mac/latest")
 
 
 def number(name: str) -> int:
@@ -52,7 +52,7 @@ def wrong_with_image(image: Path, name: str) -> str | None:
             if said != ("page.pathos.synoptic.planet", name):
                 return f"it is {said}, not version {name}"
             core = (app / "Contents/MacOS/synoptic-planet").read_bytes()
-            if b"https://api.synoptic.pathos.page" not in core or b"http://localhost" in core:
+            if b"https://api.synoptic.page" not in core or b"http://localhost" in core:
                 return "it speaks to another server"
             if str(Path.home()).encode() in core:
                 return "the name of a folder of this Mac is in it"
@@ -78,7 +78,7 @@ def wrong_with(apk: Path, code: int, name: str) -> str | None:
     # So the keys of a package for its owner only are written in it (build type `own`)
     if b"qweather=" in code_files or b"qweather_host=" in code_files:
         return "it carries its owner's keys: publish app-release.apk, not app-own.apk"
-    if b"https://api.synoptic.pathos.page" not in core:
+    if b"https://api.synoptic.page" not in core:
         return "it speaks to another server"
     sdk = Path(os.environ.get("ANDROID_HOME") or Path.home() / "Library/Android/sdk") / "build-tools"
     tools = sorted((d for d in sdk.glob("*") if (d / "aapt2").exists() and (d / "apksigner").exists()), key=lambda d: [int(x) for x in re.findall(r"\d+", d.name)])

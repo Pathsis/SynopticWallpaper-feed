@@ -242,7 +242,7 @@ test("signed Afdian webhook issues pre-bound code, sends private message, and is
   const code = await deriveActivationCode(env, "buyer@example.com", order.out_trade_no);
   assert.match(sendCall.params.content, new RegExp(code.replace(/-/g, "\\-")));
   assert.match(sendCall.params.content, /2026122800012345/);
-  assert.match(sendCall.params.content, /安卓版下载：https:\/\/api\.synoptic\.pathos\.page\/download\/planet\?o=2026122800012345&t=[0-9a-f]{32}/);
+  assert.match(sendCall.params.content, /安卓版下载：https:\/\/api\.synoptic\.page\/download\/planet\?o=2026122800012345&t=[0-9a-f]{32}/);
 
   const expectedEmailHash = await emailHash(env, "buyer@example.com");
   const codeRow = env.AUTH_DB.db.prepare(
@@ -527,7 +527,7 @@ test("signed download link serves the direct APK only for issued, non-revoked or
   const dlEnv = { ...env, DOWNLOAD_BUCKET: downloadBucket };
   const url = await signedDownloadUrl(dlEnv, order.out_trade_no);
   const parsed = new URL(url);
-  assert.equal(parsed.origin + parsed.pathname, "https://api.synoptic.pathos.page/download/planet");
+  assert.equal(parsed.origin + parsed.pathname, "https://api.synoptic.page/download/planet");
   const token = parsed.searchParams.get("t");
   assert.match(token, /^[0-9a-f]{32}$/);
   assert.equal(await verifyDownloadToken(dlEnv, order.out_trade_no, token), true);

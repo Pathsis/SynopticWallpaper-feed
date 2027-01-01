@@ -3,7 +3,7 @@
 > **当前生产配置（必须保留，供后续维护者/AI 了解）**
 >
 > - 版本化 API 网关：`https://api.synoptic.pathos.page/v1`（旧版完整 feed，包含 RainViewer `radar` 层，增强开启时客户端使用）与 `/v2`（从 manifest 去掉 RainViewer、屏蔽其雷达资产，增强关闭时客户端使用）；Worker `synoptic-api` 通过 `FEED_BUCKET` 读取私有 R2，所有 feed 路由要求 `Authorization: Bearer <FEED_API_TOKEN>`（仅 `health`/`app/config` 公开）；Worker secret `FEED_API_TOKEN` 与应用 `local.properties` `feed.apiToken` 对应；部署见 `feed-pipeline/wrangler.toml`
-> - 公开法律页面：`https://synoptic.pathos.page/privacy`、`https://synoptic.pathos.page/terms`（Cloudflare Worker `synoptic-legal`，源码 `legal-worker.js`，配置 `wrangler.legal.toml`，自定义域 `synoptic.pathos.page`；部署：`wrangler deploy -c wrangler.legal.toml`）
+> - 公开法律页面：`https://synoptic.page/privacy`、`https://synoptic.page/terms`（Cloudflare Worker `synoptic-legal`，源码 `legal-worker.js`，配置 `wrangler.legal.toml`，自定义域 `synoptic.page`；部署：`wrangler deploy -c wrangler.legal.toml`）
 > - 生产 Feed API 根地址：`https://api.synoptic.pathos.page`（`/v1`、`/v2`）；`feed.pathos.page` 公共 R2 域名已关闭，不再作为客户端回退
 > - Cloudflare Account ID：`<CLOUDFLARE_ACCOUNT_ID>`
 > - R2 Bucket：`synopticwallaper-feed`（WNAM，私有；自定义域 `feed.pathos.page` 已移除，仅 Worker `FEED_BUCKET` 绑定访问）
@@ -54,7 +54,7 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
   - `AFDIAN_USER_ID` / `AFDIAN_TOKEN`：爱发电开发者后台 `https://afdian.com/dashboard/dev` 的创作者 user_id 与 API Token（只参与 OpenAPI 签名，不写入日志）；2026-12-28 已配置，`/afdian/health` 为 `configured:true`，在创作者认证完成前 Webhook URL 保存会被平台拦截，但每 10 分钟 cron 会主动 `query-order` 自动发码
 - 邮箱/激活码：D1 只保存邮箱 `HMAC-SHA256("synoptic-email:"+email)` 与激活码 `SHA-256`，明文邮箱只用于当次派生/发私信，不落库；`afdian_orders` 记录处理状态（`fulfilled` / `send_failed` / `needs_review`）。订单里找不到可用邮箱时照样发码：该码不预绑定邮箱，由首次激活时填写的邮箱绑定（`error=email_missing_bound_on_activation`）；`needs_review` 只剩同一订单激活码冲突，需人工处理。
 - 付费素材按对象键保护：`pro-assets/` 下的内容无论从哪个地址（`/v1`、`/v2`、`/free`、`/pro`）请求，都只给 `plan=pro` 的 JWT。
-- 爱发电商品配置：售卖商品（`product_type=1`，最低 ¥1）；开启“自定义信息收集”加必填“邮箱”字段，并提示买家下单时在留言/自定义信息填激活邮箱；**不要启用自动随机回复**。Webhook URL 配到 `https://api.synoptic.pathos.page/afdian/webhook`。
+- 爱发电商品配置：售卖商品（`product_type=1`，最低 ¥1）；开启“自定义信息收集”加必填“邮箱”字段，并提示买家下单时在留言/自定义信息填激活邮箱；**不要启用自动随机回复**。Webhook URL 配到 `https://api.synoptic.page/afdian/webhook`。
 - 授权期限：爱发电订单**激活后长期有效（永久）**：发码时 `expires_at=NULL`、`license_days=NULL`，只写 `redeem_by = now + AFDIAN_REDEEM_DAYS（默认 14 天）`；未在发码起 14 天内首次激活的码返回 `invalid_code`，已激活的同一邮箱+码之后仍可换绑/重新激活。手动 `auth-codes.py --days N` 仍是发码起算的定期授权，`--license-days 14` 为可选的激活起算模式。
 - 可选环境变量：`AFDIAN_REDEEM_DAYS`（默认 `14`，首次激活期限；`0` 表示不限期）、`AFDIAN_ALLOWED_SKU_IDS` / `AFDIAN_ALLOWED_PLAN_IDS`（逗号分隔，在 `wrangler.toml` 的 `[vars]` 中；订单的商品编号或型号编号对上任意一个即发码，其他商品的订单只记日志。新增商品或型号要先加进来再上架）、`AFDIAN_RECONCILE_PAGES`（默认 2）、`AFDIAN_RECONCILE_LIMIT`（默认 20）、`DOWNLOAD_BASE_URL`（默认 `https://api.synoptic.pathos.page`）、`DOWNLOAD_SECRET`（未设置时回退 `AUTH_CODE_SECRET`/`AUTH_JWT_SECRET`，设置了请保持稳定，否则旧下载链接失效）。
 - 直接分发 APK 托管与上传（新版本覆盖同一 key）：
@@ -163,7 +163,7 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
 ## The whole Earth, for the new app
 
 Since 2026-12-31 this server is that of Synoptic Planet: the clock starts only its two jobs, buyers get its packages (`/download/planet` and `/download/mac?o=…&t=…`; the former `/download/direct?o=…` gives the new
-package too), and the pages of synoptic.pathos.page are written by `make-legal.py` from the texts of the app. The former app's jobs `feed-radar.yml` and `feed-models.yml` can still be started by hand, and `/v1`, `/v2` still
+package too), and the pages of synoptic.page are written by `make-legal.py` from the texts of the app. The former app's jobs `feed-radar.yml` and `feed-models.yml` can still be started by hand, and `/v1`, `/v2` still
 answer, with weather that is no longer renewed. To publish: `publish-direct-apk.py --product planet …`, and for Macs `wrangler r2 object put synoptic-downloads/planet/synoptic-planet.dmg --file=… --remote`.
 
 `feed-planet.yml` packs the weather of the whole Earth in one piece, without regions: `planet/manifest.json`, `planet/1/<hour>-<e|g><run>.syn` (e: ECMWF, g: NOAA GFS), and the

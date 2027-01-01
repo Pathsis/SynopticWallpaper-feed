@@ -6,7 +6,7 @@ workers_dev = false
 preview_urls = false
 
 routes = [
-  { pattern = "synoptic.pathos.page", custom_domain = true }
+  { pattern = "synoptic.page", custom_domain = true }
 ]
 
 # The landing page: files as SynopticPlanet/web/build.sh makes them. What is not among them (/privacy, /terms, /disclaimer) is answered by the worker.
