@@ -62,7 +62,7 @@ test("downloads are counted only by day, platform and version", async () => {
   await from("203.0.113.10", "/download/android", env);
   await from("203.0.113.10", "/download/mac", env);
   assert.equal(calls.length, 2);
-  assert.match(calls[0][1], /^\d{4}-\d{2}-\d{2}$/);
+  assert.match(calls[0][1], /^\d{4}-\d{2}-\d{2}T\d{2}:00Z$/);
   assert.deepEqual(calls[0].slice(2), ["android", "1.0.47"]);
   assert.deepEqual(calls[1].slice(2), ["mac", "1.0.47"]);
   assert.ok(calls.every((c) => c.length === 4), JSON.stringify(calls));

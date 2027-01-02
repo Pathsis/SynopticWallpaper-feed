@@ -24,15 +24,15 @@ async function tooMany(env, request, what) {
 const wait = () => new Response("Too many downloads from here. Please try again in a minute. 下载太频繁了，请过一分钟再试。", { status: 429, headers: { ...SAFE, "Content-Type": "text/plain; charset=utf-8", "Retry-After": "60", "Cache-Control": "no-store" } });
 const read = async (bucket, key) => { try { const v = await (await bucket.get(key)).json(); return /^\d+\.\d+\.\d+$/.test(v.versionName) ? { version: v.versionName, size: Number(v.size) || 0, sha256: /^[0-9a-f]{64}$/.test(v.sha256) ? v.sha256 : "" } : null; } catch { return null; } };
 
-/** One aggregate count per initial GET: day, platform and version only — no IP, user agent or cookie is stored. */
+/** One aggregate count per initial GET: hour, platform and version only — no IP, user agent or cookie is stored. */
 async function count(env, platform, version) {
   if (!env?.AUTH_DB) return;
-  const day = new Date().toISOString().slice(0, 10);
+  const hour = new Date().toISOString().slice(0, 13) + ":00Z";
   try {
     const statement = env.AUTH_DB.prepare(
-      "INSERT INTO download_counts (day, platform, version, count) VALUES (?, ?, ?, 1) ON CONFLICT(day, platform, version) DO UPDATE SET count = count + 1"
+      "INSERT INTO download_counts (hour, platform, version, count) VALUES (?, ?, ?, 1) ON CONFLICT(hour, platform, version) DO UPDATE SET count = count + 1"
     );
-    await statement.bind(day, platform, version || "unknown").run();
+    await statement.bind(hour, platform, version || "unknown").run();
   } catch (error) {
     console.error("download count failed", error?.message || error);
   }
