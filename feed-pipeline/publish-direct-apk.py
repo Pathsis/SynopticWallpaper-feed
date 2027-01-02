@@ -30,6 +30,19 @@ PLANET = ("planet/synoptic-planet.apk", "planet/latest.json", "https://api.synop
 # The same for Macs. The version code is that of `update::number`: 1.0.13 is 1000013
 MAC = ("planet/synoptic-planet.dmg", "planet/latest-mac.json", "https://api.synoptic.page/download/mac/latest")
 
+# And for Windows: the installer that GitHub has built (desktop.yml), never one from somebody's own computer
+WINDOWS = ("planet/synoptic-planet-setup.exe", "planet/latest-windows.json", "https://api.synoptic.page/download/windows/latest")
+
+
+def wrong_with_setup(setup: Path, name: str) -> str | None:
+    """Why an installer is not to be published. What is packed in it was looked at where it was made."""
+    b = setup.read_bytes()
+    if b[:2] != b"MZ" or "Synoptic Planet Setup".encode("utf-16-le") not in b:
+        return "it is not the installer"
+    if f"ProductVersion\0\0{name}\0".encode("utf-16-le") not in b and f"ProductVersion\0{name}\0".encode("utf-16-le") not in b:
+        return f"it is not version {name}"
+    return None
+
 
 def number(name: str) -> int:
     n = 0
@@ -116,10 +129,10 @@ def main(argv=None) -> int:
     parser.add_argument("--bucket", default="synoptic-downloads")
     parser.add_argument("--config", default="wrangler.toml")
     parser.add_argument("--manifest-only", action="store_true", help="update latest.json without re-uploading the APK")
-    parser.add_argument("--product", choices=["direct", "planet", "mac"], default="direct")
+    parser.add_argument("--product", choices=["direct", "planet", "mac", "windows"], default="direct")
     args = parser.parse_args(argv)
-    apk_key, manifest_key, apk_url = {"planet": PLANET, "mac": MAC}.get(args.product, (APK_KEY, MANIFEST_KEY, APK_URL))
-    if args.product == "mac":
+    apk_key, manifest_key, apk_url = {"planet": PLANET, "mac": MAC, "windows": WINDOWS}.get(args.product, (APK_KEY, MANIFEST_KEY, APK_URL))
+    if args.product in ("mac", "windows"):
         args.version_code = number(args.version_name)
     elif args.version_code is None:
         parser.error("--version-code is missing")
@@ -130,6 +143,8 @@ def main(argv=None) -> int:
     if args.product == "planet" and (why := wrong_with(apk, args.version_code, args.version_name)):
         parser.error(why)
     if args.product == "mac" and (why := wrong_with_image(apk, args.version_name)):
+        parser.error(why)
+    if args.product == "windows" and (why := wrong_with_setup(apk, args.version_name)):
         parser.error(why)
     data = apk.read_bytes()
     sha = hashlib.sha256(data).hexdigest()
@@ -145,7 +160,7 @@ def main(argv=None) -> int:
     if not args.manifest_only:
         run([
             "wrangler", "r2", "object", "put", f"{args.bucket}/{apk_key}",
-            f"--file={apk}", "--content-type=" + ("application/x-apple-diskimage" if args.product == "mac" else "application/vnd.android.package-archive"),
+            f"--file={apk}", "--content-type=" + ({"mac": "application/x-apple-diskimage", "windows": "application/vnd.microsoft.portable-executable"}.get(args.product, "application/vnd.android.package-archive")),
             "--remote", "-c", args.config,
         ])
     with tempfile.TemporaryDirectory() as tmp:
