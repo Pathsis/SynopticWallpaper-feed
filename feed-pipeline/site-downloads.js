@@ -1,5 +1,5 @@
 // What anybody may download at synoptic.page: the two packages as they were published last (publish-direct-apk.py), and which version they are.
-// The store holds other things too. Only the four names below are ever asked of it, whatever the address says.
+// The store holds other things too. Only the names below are ever asked of it, whatever the address says.
 // Nobody is to keep it busy: each network may begin so many downloads a minute, and all of them together so many at each place of Cloudflare's (wrangler.legal.toml). That is
 // far more than people need, also those whose program fetches a file in many pieces or who share the address of a mobile network. Who asks for more is sent away before the store is asked.
 import { getObject, objectResponse } from "./partial-content.js";
@@ -7,7 +7,12 @@ import { getObject, objectResponse } from "./partial-content.js";
 const PACKS = {
   "/download/android": { file: "planet/synoptic-planet.apk", list: "planet/latest.json", name: "apk", type: "application/vnd.android.package-archive" },
   "/download/mac": { file: "planet/synoptic-planet.dmg", list: "planet/latest-mac.json", name: "dmg", type: "application/x-apple-diskimage" },
+  // Nothing lies there before they are published: until then the answer is that they are not available
+  "/download/windows": { file: "planet/synoptic-planet-setup.exe", list: "planet/latest-windows.json", name: "exe", type: "application/vnd.microsoft.portable-executable" },
+  "/download/linux": { file: "planet/synoptic-planet.AppImage", list: "planet/latest-linux.json", name: "AppImage", type: "application/vnd.appimage" },
 };
+/** As it is counted, and as latest.json calls it: android, mac, windows, linux. */
+const platform = (path) => path.slice("/download/".length);
 const SAFE = { "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" };
 /** Which version lies there, asked of the store once a minute at most. */
 const known = new Map();
@@ -42,8 +47,8 @@ async function count(env, platform, version) {
 export async function download(request, env, path) {
   if (path === "/download/latest.json") {
     if (await tooMany(env, request, "list")) return wait();
-    const [android, mac] = await Promise.all(Object.values(PACKS).map((p) => version(env.DOWNLOADS, p.list)));
-    return new Response(request.method === "HEAD" ? null : JSON.stringify({ android, mac }), { headers: { ...SAFE, "Content-Type": "application/json", "Cache-Control": "public, max-age=300" } });
+    const all = Object.fromEntries(await Promise.all(Object.entries(PACKS).map(async ([path, p]) => [platform(path), await version(env.DOWNLOADS, p.list)])));
+    return new Response(request.method === "HEAD" ? null : JSON.stringify(all), { headers: { ...SAFE, "Content-Type": "application/json", "Cache-Control": "public, max-age=300" } });
   }
   const p = Object.hasOwn(PACKS, path) ? PACKS[path] : null; if (!p) return null;
   if (await tooMany(env, request, "file")) return wait();
@@ -52,6 +57,6 @@ export async function download(request, env, path) {
   if (request.method === "HEAD") { const o = await env.DOWNLOADS.head(p.file); return o ? new Response(null, { headers: await headersOf(o) }) : gone(); }
   const found = await getObject(env.DOWNLOADS, p.file, request); if (!found.obj) return gone();
   const range = request.headers.get("Range");
-  if (request.method === "GET" && (!range || /^bytes=0-/.test(range.trim()))) await count(env, path === "/download/android" ? "android" : "mac", (await version(env.DOWNLOADS, p.list))?.version);
+  if (request.method === "GET" && (!range || /^bytes=0-/.test(range.trim()))) await count(env, platform(path), (await version(env.DOWNLOADS, p.list))?.version);
   return objectResponse(found, await headersOf(found.obj));
 }

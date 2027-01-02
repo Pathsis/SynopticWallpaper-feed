@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import worker from "./api-worker.js";
-import { buildStats, handleStatsRequest } from "./stats-service.js";
+import { buildStats, handleStatsRequest, platformOf } from "./stats-service.js";
 
 const schema = readFileSync(new URL("./auth-schema.sql", import.meta.url), "utf8");
 const NOW = Date.now();
@@ -161,7 +161,7 @@ test("stats response is aggregate/anonymous only and consistent with stats.py", 
   assert.equal(typeof body.generated_at_ms, "number");
   assert.match(body.generated_at, /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC$/);
   assert.ok(body.notes.creem_purchase_sent.includes("Creem"));
-  assert.deepEqual(Object.keys(body.downloads.latest), ["android", "mac"]);
+  assert.deepEqual(Object.keys(body.downloads.latest), ["android", "mac", "windows", "linux"]);
   assert.equal(body.downloads.latest.android.version, "1.0.48");
   assert.equal(body.downloads.latest.mac.version, "1.0.47");
   assert.equal(body.downloads.today, 3);
@@ -174,7 +174,7 @@ test("stats response is aggregate/anonymous only and consistent with stats.py", 
   assert.equal(body.trials.total, 1);
   assert.equal(body.trials.active, 1);
   assert.equal(body.trials.converted_to_paid, 1);
-  assert.deepEqual(body.trials.by_platform, { "Android/other": 1 });
+  assert.deepEqual(body.trials.by_platform, { "Android": 1 });
   assert.equal(body.activations.Creem.codes, 1);
   assert.equal(body.activations.Creem.active_devices, 1);
   assert.equal(body.activations.Afdian.codes, 2);
@@ -237,7 +237,7 @@ test("stats supports pagination, download_hours, filters and HEAD/GET edge param
   assert.equal(clamped.records.length, 5);
 
   const badLatest = await buildStats({ ...env, DOWNLOAD_BUCKET: { async get() { throw new Error("r2 down"); } } });
-  assert.deepEqual(badLatest.downloads.latest, { android: null, mac: null });
+  assert.deepEqual(badLatest.downloads.latest, { android: null, mac: null, windows: null, linux: null });
 });
 
 test("existing worker routes stay intact beside /admin", async () => {
@@ -246,4 +246,8 @@ test("existing worker routes stay intact beside /admin", async () => {
   assert.equal(health.status, 200);
   assert.deepEqual(await health.json(), { ok: true, service: "synoptic-auth" });
   assert.equal((await handleStatsRequest(new Request("https://api.synoptic.page/admin/stats"), env)).status, 401);
+});
+
+test("the four systems are told apart by what a device calls itself", () => {
+  for (const [name, want] of [["Mac", "Mac"], ["Windows", "Windows"], ["Linux", "Linux"], ["samsung SM-F976N", "Android"], ["", "Unknown"], [null, "Unknown"]]) assert.equal(platformOf(name), want, String(name));
 });

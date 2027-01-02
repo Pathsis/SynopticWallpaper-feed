@@ -54,12 +54,18 @@ def fetch_json(url, timeout=10):
     return json.loads(proc.stdout)
 
 
+# As downloads are counted (site-downloads.js), and as people call them
+PLATFORMS = (("android", "Android"), ("mac", "Mac"), ("windows", "Windows"), ("linux", "Linux"))
+
+
 def platform_of(device_name):
     name = str(device_name or "")
     if name.startswith("Mac"):
         return "Mac"
+    if name in ("Windows", "Linux"):
+        return name
     if name:
-        return "Android/other"
+        return "Android"
     return "Unknown"
 
 
@@ -294,7 +300,7 @@ def main():
     print("【下载】")
     if latest and not latest.get("error"):
         parts = []
-        for key, label in (("android", "Android"), ("mac", "Mac")):
+        for key, label in PLATFORMS:
             item = latest.get(key) or {}
             if item.get("version"):
                 parts.append(f"{label} {item['version']}")
@@ -303,7 +309,7 @@ def main():
     if downloads["total"] == 0:
         print("下载计数: 还没有记录（按小时聚合，计数从部署后开始）")
     else:
-        print(f"今日 {downloads['today']}（Android {downloads['today_by_platform'].get('android', 0)} / Mac {downloads['today_by_platform'].get('mac', 0)}） · 近7天 {downloads['last_7d']} · 近30天 {downloads['last_30d']} · 累计 {downloads['total']}")
+        print(f"今日 {downloads['today']}（{' / '.join(f"{label} {downloads['today_by_platform'].get(key, 0)}" for key, label in PLATFORMS)}） · 近7天 {downloads['last_7d']} · 近30天 {downloads['last_30d']} · 累计 {downloads['total']}")
         print("按平台/版本: " + " · ".join(f"{k}: {v}" for k, v in sorted(downloads["by_version"].items())))
     if downloads["recent"]:
         print("最近下载（UTC 小时 · 平台 · 版本 · 次数）:")

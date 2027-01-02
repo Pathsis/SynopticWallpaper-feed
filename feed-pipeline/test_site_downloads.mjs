@@ -21,8 +21,8 @@ test("nothing else of the store can be had", async () => {
   assert.equal((await ask("/download/android", { method: "POST" })).status, 405);
 });
 test("says which version, and only that", async () => {
-  const v = await (await ask("/download/latest.json")).json(); assert.deepEqual(Object.keys(v), ["android", "mac"]); assert.deepEqual(Object.keys(v.android), ["version", "size", "sha256"]);
-  const bad = store({ "planet/latest.json": '{"versionName":"<script>"}' }); assert.deepEqual(await (await ask("/download/latest.json", {}, bad)).json(), { android: null, mac: null });
+  const v = await (await ask("/download/latest.json")).json(); assert.deepEqual(Object.keys(v), ["android", "mac", "windows", "linux"]); assert.equal(v.windows, null); assert.deepEqual(Object.keys(v.android), ["version", "size", "sha256"]);
+  const bad = store({ "planet/latest.json": '{"versionName":"<script>"}' }); assert.deepEqual(await (await ask("/download/latest.json", {}, bad)).json(), { android: null, mac: null, windows: null, linux: null });
   assert.equal((await ask("/download/mac", {}, bad)).status, 503);
 });
 test("the texts are where they were", async () => { for (const p of ["/privacy", "/terms", "/disclaimer"]) assert.equal((await ask(p)).status, 200); });
@@ -53,6 +53,16 @@ test("another address of the same house is the same network, and many networks t
 test("where the counting fails people still get their file; the version is asked for once", async () => {
   const s = store(), broken = { async limit() { throw new Error("x"); } }; for (let i = 0; i < 5; i++) assert.equal((await from("203.0.113.9", "/download/android", { DOWNLOADS: s, DOWNLOAD_EACH: broken, DOWNLOAD_ALL: broken })).status, 200);
   assert.equal(s.asked.filter((k) => k === "planet/latest.json").length, 1);
+});
+
+test("each system has its own address and its own name in the counting", async () => {
+  const counted = [], AUTH_DB = { prepare: () => ({ bind: (hour, platform, version) => ({ run: async () => { counted.push(`${platform} ${version}`); } }) }) };
+  const all = { "planet/synoptic-planet.apk": "1", "planet/synoptic-planet.dmg": "2", "planet/synoptic-planet-setup.exe": "3", "planet/synoptic-planet.AppImage": "4", "planet/latest.json": list("1.0.1"), "planet/latest-mac.json": list("1.0.2"), "planet/latest-windows.json": list("1.0.3"), "planet/latest-linux.json": list("1.0.4") };
+  const env = { DOWNLOADS: store(all), DOWNLOAD_EACH: limiter(100), DOWNLOAD_ALL: limiter(100), AUTH_DB };
+  for (const [p, name] of [["android", "Synoptic-Planet-1.0.1.apk"], ["mac", "Synoptic-Planet-1.0.2.dmg"], ["windows", "Synoptic-Planet-1.0.3.exe"], ["linux", "Synoptic-Planet-1.0.4.AppImage"]]) assert.ok((await from("203.0.113.20", `/download/${p}`, env)).headers.get("Content-Disposition").includes(name), name);
+  assert.deepEqual(counted, ["android 1.0.1", "mac 1.0.2", "windows 1.0.3", "linux 1.0.4"]);
+  // Not published: not available, and not counted
+  assert.equal((await from("203.0.113.21", "/download/windows", { ...env, DOWNLOADS: store() })).status, 503); assert.equal(counted.length, 4);
 });
 
 test("downloads are counted only by day, platform and version", async () => {

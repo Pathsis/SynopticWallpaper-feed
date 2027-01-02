@@ -38,10 +38,12 @@ async function displayDevice(deviceHash) {
   return "D-" + hex;
 }
 
-function platformOf(deviceName) {
+/** What a device calls itself when it asks for a trial or a licence (`device_name` in mac.rs, pc.rs): the computers say only their system, a phone its maker and model. */
+export function platformOf(deviceName) {
   const name = String(deviceName || "");
   if (name.startsWith("Mac")) return "Mac";
-  if (name) return "Android/other";
+  if (name === "Windows" || name === "Linux") return name;
+  if (name) return "Android";
   return "Unknown";
 }
 
@@ -84,11 +86,8 @@ async function readLatest(bucket, key) {
 }
 
 async function loadLatest(env) {
-  const [android, mac] = await Promise.all([
-    readLatest(env.DOWNLOAD_BUCKET, "planet/latest.json"),
-    readLatest(env.DOWNLOAD_BUCKET, "planet/latest-mac.json"),
-  ]);
-  return { android, mac };
+  const [android, mac, windows, linux] = await Promise.all(["latest", "latest-mac", "latest-windows", "latest-linux"].map((name) => readLatest(env.DOWNLOAD_BUCKET, `planet/${name}.json`)));
+  return { android, mac, windows, linux };
 }
 
 /** Everything below returns only aggregate numbers and anonymous short device codes. */
