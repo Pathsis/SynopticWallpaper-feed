@@ -12,10 +12,10 @@ const lines = { version: 1, cycle: T - 21600 };
 const bucket = (o = {}) => ({ o: new Map(Object.entries(o)), read: [], written: [],
   async get(k) { this.read.push(k); const v = this.o.get(k); return v === undefined ? null : { size: v.length, body: v, json: async () => JSON.parse(v) }; },
   async put(k, v) { this.written.push(k); this.o.set(k, v); } });
-const store = (m = manifest(), r = radar()) => { const o = { "planet/manifest.json": JSON.stringify(m), "planet/radar.json": JSON.stringify(r), "planet/lines.json": JSON.stringify(lines), "planet/pro/secret.syn": "secret", "tools/planet-pack": "program" }; for (const f of [...m.frames, ...m.dust, m.airports, r.open, r.all, r.sky]) { o[f.file] = "x"; if (/-e\d+\.syn/.test(f.file)) o[f.file.replace("/1/", "/web/")] = "l"; } return bucket(o); };
+const store = (m = manifest(), r = radar()) => { const o = { "planet/manifest.json": JSON.stringify(m), "planet/radar.json": JSON.stringify(r), "planet/lines.json": JSON.stringify(lines), "planet/pro/secret.syn": "secret", "tools/planet-pack": "program" }; for (const f of [...m.frames, ...m.dust, m.airports, r.open, r.all, r.sky]) { o[f.file] = "x"; if (/-e\d+\.syn/.test(f.file)) for (const k of ["half-", "light-"]) o[f.file.replace("/1/", `/web/${k}`)] = "l"; } return bucket(o); };
 
 test("only what is named may go out, whatever the lists say", () => {
-  for (const k of Object.keys({ frame: 0, light: 0, dust: 0, radar: 0, airports: 0, lines: 0 })) for (const bad of ["planet/pro/1798804800-e1798783200.syn", "tools/planet-pack", "planet/1/radar-all-1798804800.syn", "planet/1/../pro/a.syn", "planet/1/1798804800-e1798783200.syn/../../pro/x", "planet/manifest.json", "planet/1/1798804800-e1798783200.syn\n", "", null, undefined, 7, {}]) assert.equal(outside(k, bad), null, `${k} ${bad}`);
+  for (const k of Object.keys({ frame: 0, half: 0, light: 0, dust: 0, radar: 0, airports: 0, lines: 0 })) for (const bad of ["planet/pro/1798804800-e1798783200.syn", "tools/planet-pack", "planet/1/radar-all-1798804800.syn", "planet/1/../pro/a.syn", "planet/1/1798804800-e1798783200.syn/../../pro/x", "planet/manifest.json", "planet/1/1798804800-e1798783200.syn\n", "", null, undefined, 7, {}]) assert.equal(outside(k, bad), null, `${k} ${bad}`);
   assert.equal(outside("constructor", "planet/lines.json"), null);
   assert.equal(outside("frame", "planet/1/1798804800-e1798783200.syn"), "w/1798804800-e1798783200.bin");
 });
@@ -23,8 +23,9 @@ test("only what is named may go out, whatever the lists say", () => {
 test("two moments around now, and a day before them", () => {
   const f = choose(manifest(), radar(), lines, NOW);
   assert.deepEqual(f.filter((x) => x.kind === "frame").map((x) => x.valid), [T, T + 3 * H]);
-  const past = f.filter((x) => x.kind === "light").map((x) => x.valid);
-  assert.equal(past.length, 8); assert.ok(Math.min(...past) <= NOW - 24 * H);
+  assert.deepEqual(f.filter((x) => x.kind === "light").map((x) => x.valid), [T, T + 3 * H]);
+  const past = f.filter((x) => x.kind === "half").map((x) => x.valid);
+  assert.equal(past.length, 10); assert.ok(Math.min(...past) <= NOW - 24 * H);
   assert.equal(f.find((x) => x.kind === "radar").name, `w/radar-${NOW + 1}.bin`);
 });
 
@@ -40,7 +41,7 @@ test("a radar picture with RainViewer in it stays inside under any name", () => 
 
 test("lays out once, the list last, and nothing twice", async () => {
   const from = store(), to = bucket(), a = await layOut(from, to, NOW);
-  assert.equal(a.copied, 15); assert.equal(to.written.at(-1), "now.json");
+  assert.equal(a.copied, 19); assert.equal(to.written.at(-1), "now.json");
   const list = JSON.parse(to.o.get("now.json")); assert.ok(list.files.every((f) => to.o.has(f.name) && !("key" in f)));
   assert.ok(!JSON.stringify([...to.o]).includes("secret") && !from.read.some((k) => /pro|tools|radar-all/.test(k)));
   to.written.length = 0; await layOut(from, to, NOW + 300); assert.deepEqual(to.written, []);
@@ -49,6 +50,6 @@ test("lays out once, the list last, and nothing twice", async () => {
 
 test("a day that is not all there yet is no hindrance, a missing moment of now is", async () => {
   const from = store(); for (const k of [...from.o.keys()]) if (k.startsWith("planet/web/")) from.o.delete(k);
-  const to = bucket(); await layOut(from, to, NOW); assert.equal(JSON.parse(to.o.get("now.json")).files.filter((f) => f.kind === "light").length, 0);
+  const to = bucket(); await layOut(from, to, NOW); assert.equal(JSON.parse(to.o.get("now.json")).files.filter((f) => /half|light/.test(f.kind)).length, 0);
   const less = store(); less.o.delete(frame(T).file); const none = bucket(); assert.match((await layOut(less, none, NOW)).why, /both/); assert.ok(!none.o.has("now.json"));
 });

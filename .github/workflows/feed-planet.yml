@@ -48,12 +48,12 @@ jobs:
             aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/octet-stream "out/$f" "s3://$R2_BUCKET/$f"
           done < out/new.txt
           aws s3 cp --endpoint-url "$R2_ENDPOINT" --only-show-errors --content-type application/json out/planet/manifest.json "s3://$R2_BUCKET/planet/manifest.json"
-      # The day before now once more, a third as large, for the landing page (feed-pipeline/web-weather.js). Nothing of the app waits for it or fails with it
+      # The weather of the day once more, a sixth as large, and that around now also a third as large, for the landing page (feed-pipeline/web-weather.js). Nothing of the app waits for it or fails with it
       - name: The same, lighter, for the landing page
         continue-on-error: true
         timeout-minutes: 3
         env:
-          LIGHTER_SHA256: 7cc3a1563a4116824e4b49878eb5ac70edc5a5dc36a09a45cb5c3865c825dc7b
+          LIGHTER_SHA256: 75b5c008f530c408745d7e7ce4a4fa9eb3752a1149a9bad9e3a97764b61fe6d7
         run: |
           s3() { aws s3 "$1" --endpoint-url "$R2_ENDPOINT" "${@:2}"; }
           s3 cp --only-show-errors "s3://$R2_BUCKET/tools/planet-pack-light" lighter
@@ -64,8 +64,12 @@ jobs:
           import json, re, time
           now = time.time()
           for f in json.load(open('out/planet/manifest.json'))['frames']:
-              if now - 30 * 3600 < f['valid'] < now + 1800 and re.fullmatch(r'planet/1/\d{10}-[eg]\d{10}\.syn', f['file']): print(f['file'].split('/')[-1])
-          " | grep -vxFf there.txt | while read -r f; do
-            [ -f "out/planet/1/$f" ] && in="out/planet/1/$f" || { s3 cp --only-show-errors "s3://$R2_BUCKET/planet/1/$f" in.syn && in=in.syn; }
-            ./lighter light "$in" small.syn && s3 cp --only-show-errors --content-type application/octet-stream small.syn "s3://$R2_BUCKET/planet/web/$f"
+              if not re.fullmatch(r'planet/1/\d{10}-[eg]\d{10}\.syn', f['file']): continue
+              name, age = f['file'].split('/')[-1], now - f['valid']
+              if -5 * 3600 < age < 30 * 3600: print('half-' + name)
+              if -5 * 3600 < age < 4 * 3600: print('light-' + name)
+          " | { grep -vxFf there.txt || true; } | while read -r n; do
+            kind="${n%%-*}"; f="${n#*-}"
+            [ -f "out/planet/1/$f" ] && in="out/planet/1/$f" || { [ -f "in-$f" ] || s3 cp --only-show-errors "s3://$R2_BUCKET/planet/1/$f" "in-$f"; in="in-$f"; }
+            ./lighter "$kind" "$in" small.syn && s3 cp --only-show-errors --content-type application/octet-stream small.syn "s3://$R2_BUCKET/planet/web/$n"
           done

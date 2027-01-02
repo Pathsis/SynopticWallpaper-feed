@@ -6,7 +6,8 @@
 const HOUR = 3600, STEP = 3 * HOUR;
 const MAY = {
   frame: /^planet\/1\/(\d{10})-([eg])(\d{10})\.syn$/,
-  light: /^planet\/web\/(\d{10})-([eg])(\d{10})\.syn$/,
+  half: /^planet\/web\/half-(\d{10})-([eg])(\d{10})\.syn$/,
+  light: /^planet\/web\/light-(\d{10})-([eg])(\d{10})\.syn$/,
   dust: /^planet\/1\/(\d{10})-d(\d{10})\.syn$/,
   radar: /^planet\/1\/radar-open-(\d{10})\.syn$/,
   airports: /^planet\/1\/airports-(\d{10})\.gz$/,
@@ -17,7 +18,7 @@ const MOST_BYTES = 6_000_000;
 /** The name outside of a file inside; nothing for what is not to go out. */
 export function outside(kind, key, cycle) {
   const m = typeof key === "string" && Object.hasOwn(MAY, kind) && MAY[kind].exec(key); if (!m) return null;
-  return { frame: () => `w/${m[1]}-${m[2]}${m[3]}.bin`, light: () => `w/light-${m[1]}-${m[2]}${m[3]}.bin`, dust: () => `w/dust-${m[1]}-${m[2]}.bin`, radar: () => `w/radar-${m[1]}.bin`, airports: () => `w/airports-${m[1]}.bin`, lines: () => `w/lines-${Number(cycle) || 0}.bin` }[kind]();
+  return { frame: () => `w/${m[1]}-${m[2]}${m[3]}.bin`, half: () => `w/half-${m[1]}-${m[2]}${m[3]}.bin`, light: () => `w/light-${m[1]}-${m[2]}${m[3]}.bin`, dust: () => `w/dust-${m[1]}-${m[2]}.bin`, radar: () => `w/radar-${m[1]}.bin`, airports: () => `w/airports-${m[1]}.bin`, lines: () => `w/lines-${Number(cycle) || 0}.bin` }[kind]();
 }
 
 /** What the page is to have now: pairs of the file inside and its name outside, by the lists of the store. */
@@ -26,8 +27,10 @@ export function choose(manifest, radar, lines, now) {
   const a = frames.findLast((f) => f.valid <= now), b = frames.find((f) => f.valid > now);
   if (!a || !b || now - a.valid > 2 * STEP || b.valid - now > 2 * STEP) return null;
   const files = [], add = (kind, key, more = {}, cycle) => { const name = outside(kind, key, cycle); if (name) files.push({ kind, key, name, ...more }); };
-  for (const f of [a, b]) add("frame", f.file, { valid: f.valid });
-  for (let t = a.valid - STEP; t >= a.valid - 24 * HOUR; t -= STEP) { const f = frames.find((f) => f.valid === t); if (f) add("light", f.file.replace("planet/1/", "planet/web/"), { valid: t }); }
+  // The two around now as they are, a third as large (for a small screen), and a sixth (with which the page begins)
+  const less = (kind, f) => add(kind, f.file.replace("planet/1/", `planet/web/${kind}-`), { valid: f.valid });
+  for (const f of [a, b]) { add("frame", f.file, { valid: f.valid }); less("half", f); less("light", f); }
+  for (let t = a.valid - STEP; t >= a.valid - 24 * HOUR; t -= STEP) { const f = frames.find((f) => f.valid === t); if (f) less("half", f); }
   const dust = (manifest.dust ?? []).filter((d) => Number.isInteger(d?.valid)).sort((x, y) => x.valid - y.valid), d = [dust.findLast((x) => x.valid <= now), dust.find((x) => x.valid > now)];
   if (d[0] && d[1]) for (const x of d) add("dust", x.file, { valid: x.valid });
   const r = [radar?.sky, radar?.open].find((x) => Number.isInteger(x?.at) && Math.abs(now - x.at) < 3 * HOUR && !(x.from ?? []).some((s) => /rainviewer/i.test(s)));
