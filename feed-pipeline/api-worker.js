@@ -19,6 +19,7 @@ import { deleteSpentTokens, handleAuthRequest, networkOf, verifyAccessToken } fr
 import { handleAfdianRequest, reconcileAfdianOrders } from "./afdian-service.js";
 import { handleDownloadRequest } from "./download-service.js";
 import { getObject, objectResponse } from "./partial-content.js";
+import { handleStatsRequest } from "./stats-service.js";
 import { hasLicence, isShortened, needsLicence, shortened } from "./planet-access.js";
 
 const API_VERSIONS = new Set(["v1", "v2"]);
@@ -153,6 +154,17 @@ function baseObjectHeaders(obj, key, request, version) {
   return headers;
 }
 
+/** Counts every /admin request, including unauthorized ones (20 a minute per network by default). */
+async function withinAdminLimit(request, env) {
+  if (!env.ADMIN_LIMIT) return true;
+  try {
+    return (await env.ADMIN_LIMIT.limit({ key: networkOf(request.headers.get("CF-Connecting-IP")) || "unknown" })).success !== false;
+  } catch (error) {
+    console.error("the admin limit does not answer", error?.message || error);
+    return true;
+  }
+}
+
 /** Where the limit itself does not answer, nobody is kept out. */
 async function withinLimit(request, env) {
   if (!env.DOOR_LIMIT) return true;
@@ -169,6 +181,13 @@ export default {
     const url = new URL(request.url);
     // The whole Earth in one piece, for the new app: /planet/... is the object of that name, without versions or regions in the address
     const path = url.pathname.startsWith("/planet/") ? `/v2${url.pathname}` : url.pathname;
+
+    if (path === "/admin" || path.startsWith("/admin/")) {
+      if (!(await withinAdminLimit(request, env))) {
+        return jsonResponse({ error: "too_many_requests" }, 429, "v1", { "Retry-After": "60" });
+      }
+      return handleStatsRequest(request, env);
+    }
 
     // What anybody may ask without a token writes to the books or asks others in turn: not without end
     if (request.method === "POST" && /^\/(auth|afdian)\//.test(path) && !(await withinLimit(request, env))) {

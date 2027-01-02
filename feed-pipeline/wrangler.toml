@@ -31,6 +31,12 @@ name = "DOOR_LIMIT"
 namespace_id = "1001"
 simple = { limit = 60, period = 60 }
 
+# Read-only statistics endpoint for the private Synoptic Stats Android app: 20 requests a minute per network.
+[[ratelimits]]
+name = "ADMIN_LIMIT"
+namespace_id = "1004"
+simple = { limit = 20, period = 60 }
+
 [vars]
 # The one product that a code is sent for: https://ifdian.net/item/<id>. A paid order for anything else is logged and
 # gets none; add the ids of a new product or variant here (comma-separated) before it goes on sale. One of the two is enough:
