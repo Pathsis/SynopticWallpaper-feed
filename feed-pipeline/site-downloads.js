@@ -24,6 +24,20 @@ async function tooMany(env, request, what) {
 const wait = () => new Response("Too many downloads from here. Please try again in a minute. 下载太频繁了，请过一分钟再试。", { status: 429, headers: { ...SAFE, "Content-Type": "text/plain; charset=utf-8", "Retry-After": "60", "Cache-Control": "no-store" } });
 const read = async (bucket, key) => { try { const v = await (await bucket.get(key)).json(); return /^\d+\.\d+\.\d+$/.test(v.versionName) ? { version: v.versionName, size: Number(v.size) || 0, sha256: /^[0-9a-f]{64}$/.test(v.sha256) ? v.sha256 : "" } : null; } catch { return null; } };
 
+/** One aggregate count per initial GET: day, platform and version only — no IP, user agent or cookie is stored. */
+async function count(env, platform, version) {
+  if (!env?.AUTH_DB) return;
+  const day = new Date().toISOString().slice(0, 10);
+  try {
+    const statement = env.AUTH_DB.prepare(
+      "INSERT INTO download_counts (day, platform, version, count) VALUES (?, ?, ?, 1) ON CONFLICT(day, platform, version) DO UPDATE SET count = count + 1"
+    );
+    await statement.bind(day, platform, version || "unknown").run();
+  } catch (error) {
+    console.error("download count failed", error?.message || error);
+  }
+}
+
 /** The answer for an address under /download, or null where there is nothing of that name. */
 export async function download(request, env, path) {
   if (path === "/download/latest.json") {
@@ -37,5 +51,7 @@ export async function download(request, env, path) {
   const gone = () => new Response("Not available at the moment", { status: 503, headers: { ...SAFE, "Content-Type": "text/plain; charset=utf-8", "Retry-After": "60" } });
   if (request.method === "HEAD") { const o = await env.DOWNLOADS.head(p.file); return o ? new Response(null, { headers: await headersOf(o) }) : gone(); }
   const found = await getObject(env.DOWNLOADS, p.file, request); if (!found.obj) return gone();
+  const range = request.headers.get("Range");
+  if (request.method === "GET" && (!range || /^bytes=0-/.test(range.trim()))) await count(env, path === "/download/android" ? "android" : "mac", (await version(env.DOWNLOADS, p.list))?.version);
   return objectResponse(found, await headersOf(found.obj));
 }

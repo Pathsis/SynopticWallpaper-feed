@@ -54,3 +54,23 @@ test("where the counting fails people still get their file; the version is asked
   const s = store(), broken = { async limit() { throw new Error("x"); } }; for (let i = 0; i < 5; i++) assert.equal((await from("203.0.113.9", "/download/android", { DOWNLOADS: s, DOWNLOAD_EACH: broken, DOWNLOAD_ALL: broken })).status, 200);
   assert.equal(s.asked.filter((k) => k === "planet/latest.json").length, 1);
 });
+
+test("downloads are counted only by day, platform and version", async () => {
+  let calls = [];
+  const AUTH_DB = { prepare(sql) { return { bind(...values) { return { async run() { calls.push([sql, ...values]); return { meta: { changes: 1 } }; } }; } }; } };
+  const env = { DOWNLOADS: store(), DOWNLOAD_EACH: limiter(100), DOWNLOAD_ALL: limiter(100), AUTH_DB };
+  await from("203.0.113.10", "/download/android", env);
+  await from("203.0.113.10", "/download/mac", env);
+  assert.equal(calls.length, 2);
+  assert.match(calls[0][1], /^\d{4}-\d{2}-\d{2}$/);
+  assert.deepEqual(calls[0].slice(2), ["android", "1.0.47"]);
+  assert.deepEqual(calls[1].slice(2), ["mac", "1.0.47"]);
+  assert.ok(calls.every((c) => c.length === 4), JSON.stringify(calls));
+  calls = [];
+  await from("203.0.113.10", "/download/android", env, { method: "HEAD" });
+  await from("203.0.113.10", "/download/android", env, { headers: { Range: "bytes=4-" } });
+  await from("203.0.113.10", "/download/android", env, { headers: { Range: "bytes=0-" } });
+  assert.equal(calls.length, 1);
+  const broken = { prepare() { throw new Error("no table"); } };
+  assert.equal((await from("203.0.113.10", "/download/android", { ...env, AUTH_DB: broken })).status, 200);
+});

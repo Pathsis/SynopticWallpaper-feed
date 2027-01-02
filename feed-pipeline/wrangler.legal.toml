@@ -18,6 +18,12 @@ directory = "../../SynopticPlanet/web/dist"
 binding = "DOWNLOADS"
 bucket_name = "synoptic-downloads"
 
+# Aggregate download counts only (day, platform, version); see site-downloads.js
+[[d1_databases]]
+binding = "AUTH_DB"
+database_name = "synoptic-auth"
+database_id = "5d2bfffb-a82e-45c1-ae0f-28b6daa1b01f"
+
 # So many a minute: from one network (of each file's pieces too), and from all of them at one place of Cloudflare's (site-downloads.js)
 [[ratelimits]]
 name = "DOWNLOAD_EACH"

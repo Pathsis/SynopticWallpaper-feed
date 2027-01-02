@@ -75,3 +75,12 @@ CREATE TABLE IF NOT EXISTS trial_claims (
   claims INTEGER NOT NULL,
   PRIMARY KEY (day, net_hash)
 );
+
+-- Downloads of the packages at synoptic.page, counted per day, platform and version only.
+CREATE TABLE IF NOT EXISTS download_counts (
+  day TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  version TEXT NOT NULL,
+  count INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, platform, version)
+);

@@ -45,8 +45,9 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
   wrangler d1 execute synoptic-auth --file=auth-migrations/20261228-redeem-by.sql --remote
   wrangler d1 execute synoptic-auth --file=auth-migrations/20261229-trial-claims.sql --remote
   wrangler d1 execute synoptic-auth --file=auth-migrations/20270102-creem.sql --remote
+  wrangler d1 execute synoptic-auth --file=auth-migrations/20270102-download-counts.sql --remote
   ```
-  对应 `order_id`/`afdian_orders`、`license_days`、`redeem_by`、`trial_claims`；`trial_claims` 缺失时 `POST /auth/trial` 会返回 503 `trial_limit_unavailable` 而不是绕过网络限流。
+  对应 `order_id`/`afdian_orders`、`license_days`、`redeem_by`、`trial_claims`、`creem_instance_id`、`download_counts`；`trial_claims` 缺失时 `POST /auth/trial` 会返回 503 `trial_limit_unavailable` 而不是绕过网络限流。
 - `allowRebind` 语义：手动激活传 `allowRebind:true`（或省略），被淘汰的旧设备（同 `deviceId`）需等待 24h 冷却后才可手动重新绑定并吊销当前设备；客户端静默恢复（刷新失败后用保存的邮箱+激活码重激活）传 `allowRebind:false`，旧设备只得到 `403 device_revoked`，不会把新手机踢下线。
 - 密钥（`wrangler secret put <NAME> -c wrangler.toml`）：
   - `AUTH_JWT_SECRET`：签发/校验 30 分钟 access JWT（旧 `FEED_API_TOKEN` 继续兼容 Play/旧包）
@@ -59,6 +60,7 @@ Worker `synoptic-api` 同时承载 `/auth/*`（源码 `auth-service.js`）与 `/
 - 授权期限：爱发电订单**激活后长期有效（永久）**：发码时 `expires_at=NULL`、`license_days=NULL`，只写 `redeem_by = now + AFDIAN_REDEEM_DAYS（默认 14 天）`；未在发码起 14 天内首次激活的码返回 `invalid_code`，已激活的同一邮箱+码之后仍可换绑/重新激活。手动 `auth-codes.py --days N` 仍是发码起算的定期授权，`--license-days 14` 为可选的激活起算模式。
 - 可选环境变量：`AFDIAN_REDEEM_DAYS`（默认 `14`，首次激活期限；`0` 表示不限期）、`AFDIAN_ALLOWED_SKU_IDS` / `AFDIAN_ALLOWED_PLAN_IDS`（逗号分隔，在 `wrangler.toml` 的 `[vars]` 中；订单的商品编号或型号编号对上任意一个即发码，其他商品的订单只记日志。新增商品或型号要先加进来再上架）、`AFDIAN_RECONCILE_PAGES`（默认 2）、`AFDIAN_RECONCILE_LIMIT`（默认 20）、`DOWNLOAD_BASE_URL`（默认 `https://api.synoptic.pathos.page`）、`DOWNLOAD_SECRET`（未设置时回退 `AUTH_CODE_SECRET`/`AUTH_JWT_SECRET`，设置了请保持稳定，否则旧下载链接失效）。
 - Creem 英文购买：`[vars]` 的 `CREEM_PRODUCT_ID = "prod_6LaWZdE95a6QS5sqElfV9f"`、`CREEM_STORE_ID = "sto_7aZcqGIUJfHhjKZu3Cdhim"`（公开标识，不是密钥）；`CREEM_API_BASE` 可选，默认 `https://api.creem.io`。产品若改为测试模式测试，需同时换这两个值并把 `CREEM_API_BASE` 设为 `https://test-api.creem.io`。许可证密钥只以 SHA-256 作为 `code_hash` 保存，D1 不存明文密钥。
+- 公开下载聚合计数与统计工具：`site-downloads.js` 只在每次初始 GET（不带 Range 或 `Range: bytes=0-`，不含 HEAD、续传分片）时向 D1 `download_counts(day, platform, version, count)` 加 1，只存日期、平台、版本号与次数，不存 IP、UA、Cookie 或逐条请求记录；`wrangler.legal.toml` 为 `synoptic-legal` 绑定 `AUTH_DB`。`python3 stats.py` 用 `wrangler d1 execute ... --remote --json` 输出下载/试用/激活/连接聚合数字（`--json` 可机读，`--offline` 跳过官网版本查询）；不输出邮箱、激活码、设备哈希、IP 或个人记录。
 - 直接分发 APK 托管与上传（新版本覆盖同一 key）：
   ```sh
   wrangler r2 bucket create synoptic-downloads   # 仅首次
